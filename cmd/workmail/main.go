@@ -168,7 +168,7 @@ func printHelp() {
 Usage:
   workmail-mcp stdio                     Run MCP over stdin/stdout (recommended for Hermes)
   workmail-mcp serve                     Run authenticated streamable HTTP MCP on loopback
-  workmail-mcp doctor                    Verify IMAPS TLS/login and folder listing
+  workmail-mcp doctor                    Verify backend TLS/login and folder listing
   workmail-mcp doctor --latest-subject   Also verify read-only message metadata access and print the latest subject
   workmail-mcp token                     Generate a random 256-bit bearer token
   workmail-mcp version                   Print version

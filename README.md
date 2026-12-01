@@ -1,6 +1,6 @@
 # workmail-mcp
 
-`workmail-mcp` is a small, local, security-focused bridge between an IMAP mailbox (initially Zimbra) and MCP-capable AI clients. Reads are direct; every write (send, move, delete, flag mutation) requires a two-phase `mail_*_request` + `mail_confirm` confirmation.
+`workmail-mcp` is a small, local, security-focused bridge between a mailbox (IMAPS, or JMAP over HTTPS) and MCP-capable AI clients. Reads are direct; every write (send, move, delete, flag mutation) requires a two-phase `mail_*_request` + `mail_confirm` confirmation.
 
 The primary target is Windows. One binary supports:
 
@@ -17,10 +17,10 @@ There is no direct write path.
 The project deliberately does **not** implement:
 
 - folder creation
-- arbitrary/raw IMAP commands
+- arbitrary/raw IMAP commands or JMAP methods
 - a public network listener
 
-IMAP is always implicit TLS (`IMAPS`, normally port 993) with normal certificate and hostname verification. SMTP send uses verified TLS (implicit TLS on 465, otherwise mandatory STARTTLS, except loopback test delivery without AUTH). HTTP mode refuses non-loopback bind addresses and requires a bearer token. Email bodies and attachments are treated as untrusted data.
+IMAP is always implicit TLS (`IMAPS`, normally port 993) with normal certificate and hostname verification. JMAP uses verified HTTPS; plain `http` is accepted only for loopback hosts. SMTP send uses verified TLS (implicit TLS on 465, otherwise mandatory STARTTLS, except loopback test delivery without AUTH); the JMAP backend submits through `EmailSubmission` instead. HTTP mode refuses non-loopback bind addresses and requires a bearer token. Email bodies and attachments are treated as untrusted data.
 
 See [SECURITY.md](SECURITY.md) for the threat model.
 
@@ -28,13 +28,13 @@ See [SECURITY.md](SECURITY.md) for the threat model.
 
 | Tool | Purpose |
 | --- | --- |
-| `mail_list_folders` | List visible IMAP folders |
-| `mail_stats` | Total/unseen counts per folder via IMAP STATUS (counts only) |
-| `mail_search` | Structured full-text/header/date search returning metadata (including IMAP flags, e.g. `\Seen`) |
-| `mail_recent` | Recent message metadata (including IMAP flags) |
-| `mail_get` | One bounded message body plus attachment metadata (including IMAP flags) |
+| `mail_list_folders` | List visible mail folders |
+| `mail_stats` | Total/unseen counts per folder (counts only) |
+| `mail_search` | Structured full-text/header/date search returning metadata (including flags, e.g. `\Seen`) |
+| `mail_recent` | Recent message metadata (including flags) |
+| `mail_get` | One bounded message body plus attachment metadata (including flags) |
 | `mail_get_attachment` | One bounded attachment as base64 |
-| `mail_get_thread` | Bounded thread reconstruction using mail identifiers (including IMAP flags) |
+| `mail_get_thread` | Bounded thread reconstruction using mail identifiers (including flags) |
 | `mail_send_request` | Stage an email send (frozen; needs `mail_confirm`) |
 | `mail_move_request` | Stage moving one message to an existing folder (frozen; needs `mail_confirm`) |
 | `mail_delete_request` | Stage permanent delete of one message (frozen; needs `mail_confirm`) |
@@ -87,9 +87,11 @@ WORKMAIL_JMAP_ACCOUNT             (default: primary mail account)
 
 `WORKMAIL_JMAP_URL` `https` is verified TLS; plain `http` is
 allowed only for loopback hosts. Message identity on the JMAP
-backend is the server-issued `id` used in place of `uid`.
+backend is the server-issued `id` used in place of `uid`. The JMAP
+backend sends through `EmailSubmission`, so the `WORKMAIL_SMTP_*`
+variables below apply to the IMAP backend only.
 
-Required for IMAP operations:
+Required for the IMAP backend (the default):
 
 ```text
 WORKMAIL_IMAP_HOST
@@ -105,7 +107,7 @@ WORKMAIL_HTTP_ADDR=127.0.0.1:8787
 WORKMAIL_API_TOKEN           OR WORKMAIL_API_TOKEN_FILE
 ```
 
-Sending mail uses SMTP with verified TLS (implicit TLS on 465, otherwise
+Sending mail with the IMAP backend uses SMTP with verified TLS (implicit TLS on 465, otherwise
 mandatory STARTTLS, except loopback test delivery without AUTH). SMTP identity defaults to the IMAP identity, so a
 typical Zimbra setup needs no extra variables; overrides when needed:
 
@@ -158,7 +160,7 @@ Protect secret files with Windows ACLs appropriate to your account and do not pl
 ```text
 workmail-mcp stdio                     MCP over stdin/stdout
 workmail-mcp serve                     authenticated streamable HTTP MCP on loopback
-workmail-mcp doctor                    test TLS, IMAP login, and folder listing
+workmail-mcp doctor                    test backend TLS/login and folder listing
 workmail-mcp doctor --latest-subject   also test read-only message metadata access
 workmail-mcp token                     generate a 256-bit bearer token
 workmail-mcp version                   print build version
@@ -173,7 +175,7 @@ workmail-mcp.exe doctor
 
 A successful basic check prints only a success status; credentials and mailbox content are not printed.
 
-For a stronger end-to-end IMAP diagnostic, explicitly opt in to a message metadata probe:
+For a stronger end-to-end diagnostic, explicitly opt in to a message metadata probe:
 
 ```cmd
 workmail-mcp.exe doctor --latest-subject
@@ -187,6 +189,8 @@ Example:
 OK: IMAPS TLS, authentication, and folder listing succeeded
 OK: latest subject in INBOX [untrusted mailbox data]: Example message subject
 ```
+
+With `WORKMAIL_BACKEND=jmap` the first line reads `OK: JMAP session, authentication, and folder listing succeeded`; the metadata probe is identical.
 
 If the configured default folder is empty, the command reports that the metadata probe succeeded and that the folder contains no messages.
 
@@ -224,13 +228,13 @@ mail_confirm
 
 ### 2. Call `mail_list_folders` through MCP
 
-This verifies the full path from a manual MCP client through `stdio` to the live IMAP mailbox:
+This verifies the full path from a manual MCP client through `stdio` to the live mailbox:
 
 ```cmd
 py -3 -c "import subprocess,json; p=subprocess.Popen(['workmail-mcp-windows-amd64.exe','stdio'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE); send=lambda x:(p.stdin.write(json.dumps(x,separators=(',',':')).encode()+b'\n'),p.stdin.flush()); send({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'manual-test','version':'1.0'}}}); p.stdout.readline(); send({'jsonrpc':'2.0','method':'notifications/initialized','params':{}}); send({'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'mail_list_folders','arguments':{}}}); print(p.stdout.readline().decode().strip()); p.terminate()"
 ```
 
-The result should contain mailbox folders such as `INBOX` and any other folders visible to the configured IMAP account.
+The result should contain mailbox folders such as `INBOX` and any other folders visible to the configured account.
 
 ### 3. Call `mail_recent` through MCP
 
@@ -244,16 +248,16 @@ Together, the diagnostic paths separate failures cleanly:
 
 ```text
 doctor
-  -> TLS / IMAP / authentication / folder listing
+  -> backend TLS / authentication / folder listing
 
 doctor --latest-subject
-  -> read-only folder SELECT / SEARCH / envelope FETCH
+  -> read-only folder listing / newest-message metadata
 
 manual stdio initialize + tools/list
   -> MCP stdio transport and tool schemas
 
 manual tools/call
-  -> MCP -> mail service -> live IMAP end-to-end
+  -> MCP -> mail service -> live mailbox end-to-end
 ```
 
 ## Hermes
@@ -327,19 +331,30 @@ bash scripts/integration-test.sh
 
 The generated CA, certificate, test mailbox, password, messages, container, and temporary files exist only for the test run and are removed afterward. The test never enables `InsecureSkipVerify` or another TLS-verification bypass.
 
-The code is intentionally split so MCP handlers cannot issue raw IMAP commands directly:
+### Automated JMAP integration test
+
+A second deterministic suite drives the real binary over MCP `stdio` against an in-repo JMAP fixture that implements the RFC 8620/8621 subset used by the bridge. It needs Go and Python 3, but no Docker and no network access:
+
+```text
+bash scripts/integration-test-jmap.sh
+```
+
+It verifies all twelve MCP tools with JMAP `id` refs (instead of `uid`), the full two-phase write flow, and the guardrails.
+
+The code is intentionally split so MCP handlers cannot issue raw IMAP commands or JMAP methods directly:
 
 ```text
 cmd/workmail/       CLI and process lifecycle
 internal/config/    validated environment configuration
 internal/mail/      domain types and MIME parser
 internal/imap/      TLS/read-only IMAP implementation
+internal/jmap/      JMAP implementation behind the same interfaces
 internal/auth/      bearer-token HTTP middleware
 internal/mcp/       bounded MCP tools and transports
 ```
 
 ## Operational model
 
-There is no mailbox mirror, database, Redis, vector store, or background index. Requests perform live, bounded IMAP operations. Whole-message download is allowed only after checking the server-reported RFC822 size against the configured maximum.
+There is no mailbox mirror, database, Redis, vector store, or background index. Requests perform live, bounded backend operations. Whole-message download is allowed only after checking the server-reported size against the configured maximum.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/ROADMAP.md](docs/ROADMAP.md).

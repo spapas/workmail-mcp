@@ -18,6 +18,13 @@ import (
 	maildomain "github.com/spapas/workmail-mcp/internal/mail"
 )
 
+const (
+	// defaultResponseBytes bounds responses that carry no configured payload.
+	defaultResponseBytes = 8 << 20
+	// blobEnvelopeBytes leaves room for the JSON wrapper around a base64 blob.
+	blobEnvelopeBytes = 64 << 10
+)
+
 // Capabilities for read-only JMAP calls.
 var usingCaps = []string{"urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"}
 
@@ -122,6 +129,11 @@ type response struct {
 
 // call posts one batch of method calls and returns the responses.
 func (c *Client) call(ctx context.Context, calls [][]any, using []string) ([]response, error) {
+	return c.callLimit(ctx, calls, using, defaultResponseBytes)
+}
+
+// callLimit posts one batch and rejects responses above maxBytes.
+func (c *Client) callLimit(ctx context.Context, calls [][]any, using []string, maxBytes int64) ([]response, error) {
 	body, err := json.Marshal(map[string]any{"using": using, "methodCalls": calls})
 	if err != nil {
 		return nil, fmt.Errorf("jmap encode: %w", err)
@@ -144,10 +156,19 @@ func (c *Client) call(ctx context.Context, calls [][]any, using []string) ([]res
 		return nil, fmt.Errorf("jmap call: status %d", resp.StatusCode)
 	}
 
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("jmap read: %w", err)
+	}
+
+	if int64(len(payload)) > maxBytes {
+		return nil, fmt.Errorf("jmap response exceeds %d bytes", maxBytes)
+	}
+
 	var envelope struct {
 		Responses []json.RawMessage `json:"methodResponses"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&envelope); err != nil {
+	if err := json.Unmarshal(payload, &envelope); err != nil {
 		return nil, fmt.Errorf("jmap decode: %w", err)
 	}
 
@@ -189,8 +210,13 @@ func (c *Client) first(ctx context.Context, name string, args map[string]any, ou
 
 // firstWith calls one method with explicit capabilities and decodes its payload.
 func (c *Client) firstWith(ctx context.Context, name string, args map[string]any, using []string, out any) error {
+	return c.firstWithLimit(ctx, name, args, using, defaultResponseBytes, out)
+}
+
+// firstWithLimit calls one method and bounds the response to maxBytes.
+func (c *Client) firstWithLimit(ctx context.Context, name string, args map[string]any, using []string, maxBytes int64, out any) error {
 	id := "c1"
-	resps, err := c.call(ctx, [][]any{{name, args, id}}, using)
+	resps, err := c.callLimit(ctx, [][]any{{name, args, id}}, using, maxBytes)
 	if err != nil {
 		return err
 	}

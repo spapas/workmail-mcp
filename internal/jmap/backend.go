@@ -2,6 +2,7 @@ package jmap
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -375,12 +376,24 @@ func (b *Backend) GetAttachment(ctx context.Context, ref maildomain.Ref, index i
 		} `json:"list"`
 	}
 	args := map[string]any{"accountId": c.account, "ids": []string{att.BlobID}}
-	if err := c.firstWith(ctx, "Blob/get", args, append(usingCaps, "urn:ietf:params:jmap:blob"), &out); err != nil {
+	// Blob/get inlines base64, so size the cap from the decoded limit.
+	using := append(append([]string{}, usingCaps...), "urn:ietf:params:jmap:blob")
+	encoded := int64(base64.StdEncoding.EncodedLen(int(b.cfg.MaxAttachmentBytes)))
+	if err := c.firstWithLimit(ctx, "Blob/get", args, using, encoded+blobEnvelopeBytes, &out); err != nil {
 		return maildomain.Attachment{}, err
 	}
 
 	if len(out.List) == 0 {
 		return maildomain.Attachment{}, fmt.Errorf("blob %q not found", att.BlobID)
+	}
+
+	data, err := base64.StdEncoding.DecodeString(out.List[0].Data)
+	if err != nil {
+		return maildomain.Attachment{}, fmt.Errorf("blob %q decode: %w", att.BlobID, err)
+	}
+
+	if int64(len(data)) > b.cfg.MaxAttachmentBytes {
+		return maildomain.Attachment{}, fmt.Errorf("attachment is %d bytes, exceeding limit %d", len(data), b.cfg.MaxAttachmentBytes)
 	}
 
 	meta := maildomain.AttachmentMeta{

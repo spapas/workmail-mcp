@@ -54,18 +54,19 @@ func (b *Backend) SendMessage(ctx context.Context, req maildomain.SendRequest) (
 		create["bcc"] = addrs(req.Bcc)
 	}
 
+	bodyValues := map[string]any{}
 	if strings.TrimSpace(req.BodyText) != "" {
 		create["textBody"] = []any{map[string]string{"partId": "text", "type": "text/plain"}}
-		create["bodyValues"] = map[string]any{"text": map[string]string{"value": req.BodyText}}
+		bodyValues["text"] = map[string]string{"value": req.BodyText}
 	}
 
 	if strings.TrimSpace(req.BodyHTML) != "" {
-		html := map[string]string{"partId": "html", "type": "text/html"}
-		if _, ok := create["textBody"]; ok {
-			create["htmlBody"] = []any{html}
-		} else {
-			create["textBody"] = []any{html}
-		}
+		create["htmlBody"] = []any{map[string]string{"partId": "html", "type": "text/html"}}
+		bodyValues["html"] = map[string]string{"value": req.BodyHTML}
+	}
+
+	if len(bodyValues) > 0 {
+		create["bodyValues"] = bodyValues
 	}
 
 	if strings.TrimSpace(req.InReplyTo) != "" {

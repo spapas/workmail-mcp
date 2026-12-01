@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Deterministic JMAP MCP integration suite (`scripts/integration-test-jmap.sh`
+  plus an in-repo RFC 8620/8621 fixture): all twelve tools, id-based refs, the
+  full two-phase write flow, and guardrails. Runs in CI without Docker.
+
+### Fixed
+
+- JMAP: derive the `Blob/get` response cap from `WORKMAIL_MAX_ATTACHMENT_BYTES`
+  instead of a fixed 8 MiB, which rejected attachments above roughly 6 MiB.
+  Decoded attachment bytes are checked against the limit as well.
+- JMAP send: include `bodyValues` for HTML parts, so HTML bodies are no longer
+  dropped and HTML-only sends are valid.
+
+### Changed
+
+- Document JMAP throughout: README, `docs/WRITE.md`, `docs/CLIENTS.md`,
+  `docs/ROADMAP.md`, `SECURITY.md`, `AGENTS.md`, `.env.example`, and the
+  `doctor` help text.
+
 ## [0.5.0] - 2026-11-19
 
 ### Added

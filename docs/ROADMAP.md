@@ -23,10 +23,13 @@
 - [x] client/security/architecture documentation
 - [x] basic smoke test against the owner's Zimbra server: TLS, authentication, folder listing, MCP initialize/tools list, and `mail_list_folders`
 - [x] two-phase write operations with mandatory confirmation: send (verified SMTP), move, delete, flag mutation (`mail_*_request` + `mail_confirm`, single-use expiring IDs, no direct write path)
+- [x] JMAP backend (`WORKMAIL_BACKEND=jmap`) behind the same `mail.Service` / `mail.WriteService` interfaces, with id-based refs and `EmailSubmission` send
+- [x] deterministic JMAP MCP integration suite against an in-repo RFC 8620/8621 fixture (no Docker or network)
 
 ## Requires the owner's real environment
 
 - [x] OpenCode MCP stdio end-to-end on the owner's Windows machine (`mail_list_folders`, `mail_search`, `mail_get`, `mail_stats` against Zimbra)
+- [x] JMAP backend live validation against Stalwart
 - [ ] full Zimbra validation for `mail_recent`, `mail_get_attachment`, and `mail_get_thread`
 - [ ] Hermes end-to-end tool invocation on the owner's Windows machine
 - [ ] ChatGPT end-to-end test when the account/workspace supports custom MCP and Secure MCP Tunnel
@@ -46,6 +49,6 @@
 ## Explicitly out of scope
 
 - creating folders
-- raw/arbitrary IMAP commands
+- raw/arbitrary IMAP commands or JMAP methods
 - full mailbox synchronization
 - database or vector-store indexing

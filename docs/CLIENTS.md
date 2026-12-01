@@ -4,7 +4,9 @@
 
 Hermes can run `workmail-mcp` directly as a local stdio MCP server. This is the simplest path because there is no network listener and no bearer token.
 
-1. Configure the `WORKMAIL_IMAP_*` environment variables in the environment that launches Hermes.
+1. Configure the mailbox backend in the environment that launches Hermes:
+   - IMAP (default): `WORKMAIL_IMAP_*`
+   - JMAP: `WORKMAIL_BACKEND=jmap` plus `WORKMAIL_JMAP_URL` / `WORKMAIL_JMAP_USERNAME` / `WORKMAIL_JMAP_PASSWORD` (or `_FILE`)
 2. Verify the mailbox first with `workmail-mcp.exe doctor`.
 3. Add the server:
 

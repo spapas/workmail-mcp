@@ -19,22 +19,27 @@ Rules:
 - `pending_id` values are random 128-bit IDs (base64url), single-use, and
   expire after `WORKMAIL_CONFIRM_TTL` (default 5m, range 1m–30m).
 - Confirm executes **exactly the frozen payload**: clients cannot change
-  recipients, folders, UIDs, or flags at confirm time.
+  recipients, folders, message ids, or flags at confirm time.
 - Unknown, reused, or expired IDs fail; the client must re-request.
 - Bodies are never echoed in request summaries or logs.
-- BCC recipients travel in the SMTP envelope only, never in message headers.
+- BCC recipients travel in the submission envelope only, never in message headers.
 
 ## Tools
 
 | Tool | Effect |
 | --- | --- |
 | `mail_send_request` | Stage an email send (To/Cc/Bcc, subject, text/HTML body) |
-| `mail_move_request` | Stage moving one UID to an existing folder (MOVE, or COPY + expunge fallback) |
-| `mail_delete_request` | Stage permanent delete of one UID (STORE `\Deleted` + expunge, UIDPLUS when offered) |
+| `mail_move_request` | Stage moving one message to an existing folder |
+| `mail_delete_request` | Stage permanent delete of one message |
 | `mail_set_flags_request` | Stage flag update; allowlist: `\Seen`, `\Flagged`, `\Answered`, `\Draft` (`\Deleted` rejected — use the delete flow) |
 | `mail_confirm` | Execute one staged operation by `pending_id` |
 
 ## Transports
+
+Message references are backend-specific: IMAP tools take `uid`, JMAP tools take
+the server-issued `id`. All other inputs and outputs are identical.
+
+IMAP backend:
 
 - Move/delete/flags use IMAPS with a `ReadOnly: false` SELECT, only inside the
   confirm step. Read paths still select `ReadOnly: true`.
@@ -44,6 +49,14 @@ Rules:
 - SMTP identity defaults to the IMAP identity (`WORKMAIL_SMTP_HOST` defaults
   to `WORKMAIL_IMAP_HOST`, credentials and From default likewise) so a typical
   Zimbra setup needs no extra config; explicit `WORKMAIL_SMTP_*` overrides win.
+
+JMAP backend (`WORKMAIL_BACKEND=jmap`):
+
+- Move rewrites `mailboxIds` through `Email/set`; delete destroys the email;
+  flags patch keywords (`$seen`, `$flagged`, `$answered`, `$draft`).
+- Send creates a draft in the Drafts mailbox, submits it with
+  `EmailSubmission` (the envelope carries Bcc), then files the draft in Sent.
+- `WORKMAIL_SMTP_*` is unused.
 
 ## Limits
 

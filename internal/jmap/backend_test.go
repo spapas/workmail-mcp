@@ -1,6 +1,7 @@
 package jmap
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -15,7 +16,9 @@ import (
 
 // fakeJMAP answers JMAP calls with canned Stalwart-flavored data.
 type fakeJMAP struct {
-	t *testing.T
+	t          *testing.T
+	blobData   []byte
+	lastCreate map[string]any
 }
 
 func (f *fakeJMAP) session(w http.ResponseWriter, r *http.Request) {
@@ -102,8 +105,13 @@ func (f *fakeJMAP) call(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		data := f.blobData
+		if data == nil {
+			data = []byte("hello")
+		}
+
 		respond(map[string]any{"accountId": "a1", "list": []any{
-			map[string]any{"id": "b1", "data": base64.StdEncoding.EncodeToString([]byte("hello")), "size": 5},
+			map[string]any{"id": "b1", "data": base64.StdEncoding.EncodeToString(data), "size": len(data)},
 		}})
 	case "Identity/get":
 		if !has("urn:ietf:params:jmap:submission") {
@@ -136,6 +144,10 @@ func (f *fakeJMAP) emailSet(raw json.RawMessage) map[string]any {
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return map[string]any{"accountId": "a1"}
+	}
+
+	if args.Create != nil {
+		f.lastCreate = args.Create
 	}
 
 	if len(args.Create) > 0 {
@@ -191,8 +203,18 @@ func (f *fakeJMAP) email(id string) map[string]any {
 }
 
 func testBackend(t *testing.T) (*Backend, func()) {
+	b, _, done := newTestBackend(t, nil, nil)
+	return b, done
+}
+
+// newTestBackend wires the fake server; tweaks run before the server starts.
+func newTestBackend(t *testing.T, tweakFake func(*fakeJMAP), tweakCfg func(*config.Config)) (*Backend, *fakeJMAP, func()) {
 	t.Helper()
 	f := &fakeJMAP{t: t}
+	if tweakFake != nil {
+		tweakFake(f)
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/jmap", f.session)
 	mux.HandleFunc("/jmap/", f.call)
@@ -213,7 +235,11 @@ func testBackend(t *testing.T) (*Backend, func()) {
 		ConfirmTTL:         5 * time.Minute,
 		OperationTimeout:   10 * time.Second,
 	}
-	return New(cfg), srv.Close
+	if tweakCfg != nil {
+		tweakCfg(&cfg)
+	}
+
+	return New(cfg), f, srv.Close
 }
 
 func TestListFolders(t *testing.T) {
@@ -312,6 +338,59 @@ func TestGetAttachment(t *testing.T) {
 
 	if att.Filename != "a.txt" {
 		t.Fatalf("unexpected attachment: %+v", att)
+	}
+}
+
+func TestGetAttachmentRejectsOversizeBlob(t *testing.T) {
+	big := bytes.Repeat([]byte("x"), 2<<20)
+	b, _, done := newTestBackend(t,
+		func(f *fakeJMAP) { f.blobData = big },
+		func(c *config.Config) { c.MaxAttachmentBytes = 1 << 20 },
+	)
+	defer done()
+
+	ref, err := maildomain.NormalizeRef("INBOX", "INBOX", 0, "e1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Metadata claims 5 bytes, so the decoded-size and response caps must reject it.
+	if _, err := b.GetAttachment(t.Context(), ref, 0); err == nil {
+		t.Fatal("expected oversize blob rejection")
+	} else if !strings.Contains(err.Error(), "exceed") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestSendSetsHTMLBodyValues(t *testing.T) {
+	b, f, done := newTestBackend(t, nil, nil)
+	defer done()
+
+	_, err := b.SendMessage(t.Context(), maildomain.SendRequest{
+		To:       []string{"user@example.test"},
+		Subject:  "html send",
+		BodyText: "text marker",
+		BodyHTML: "<p>html marker</p>",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	draft, ok := f.lastCreate["draft"].(map[string]any)
+	if !ok {
+		t.Fatalf("no draft create recorded: %+v", f.lastCreate)
+	}
+
+	values, ok := draft["bodyValues"].(map[string]any)
+	if !ok {
+		t.Fatalf("draft has no bodyValues: %+v", draft)
+	}
+
+	for part, want := range map[string]string{"text": "text marker", "html": "<p>html marker</p>"} {
+		entry, ok := values[part].(map[string]any)
+		if !ok || entry["value"] != want {
+			t.Fatalf("bodyValues[%q] = %+v, want %q", part, values[part], want)
+		}
 	}
 }
 
