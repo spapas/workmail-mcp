@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end MCP stdio suite against the deterministic JMAP fixture.
 
-Covers all twelve MCP tools with JMAP id-based refs, the full two-phase
+Covers all thirteen MCP tools with JMAP id-based refs, the full two-phase
 write flow, and the guardrails. No Docker or network access is needed.
 """
 
@@ -18,6 +18,8 @@ from mcp_write import expect_error, raw_call
 SEND_SUBJECT = "Integration JMAP send"
 SEND_TEXT = "jmap send text marker"
 SEND_HTML = "<p>jmap send html marker</p>"
+DRAFT_SUBJECT = "Integration JMAP draft"
+DRAFT_TEXT = "jmap draft body marker"
 
 
 def search(client: MCPClient, folder: str, subject: str) -> list[dict]:
@@ -111,6 +113,10 @@ def check_guardrails(client: MCPClient) -> None:
         "send without recipients",
     )
     expect_error(
+        raw_call(client, "mail_save_draft_request", {}),
+        "draft without subject or body",
+    )
+    expect_error(
         raw_call(client, "mail_confirm", {"pending_id": "does-not-exist"}),
         "confirm unknown id",
     )
@@ -184,6 +190,31 @@ def check_writes(client: MCPClient) -> None:
     ]
     assert SEND_TEXT in message.get("body_text", ""), message
     assert SEND_HTML in message.get("body_html", ""), message
+
+    pending = client.call_tool(
+        "mail_save_draft_request",
+        {
+            "to": [USERNAME],
+            "subject": DRAFT_SUBJECT,
+            "body_text": DRAFT_TEXT,
+        },
+    )
+    assert pending["kind"] == "save_draft", pending
+    assert DRAFT_TEXT not in str(pending), pending
+    confirmed = client.call_tool("mail_confirm", {"pending_id": pending["pending_id"]})
+    draft = confirmed.get("draft") or {}
+    assert draft.get("folder") == "Drafts" and draft.get("id"), confirmed
+    expect_error(
+        raw_call(client, "mail_confirm", {"pending_id": pending["pending_id"]}),
+        "reused draft confirmation",
+    )
+
+    stored = exact_subject(search(client, "Drafts", DRAFT_SUBJECT), DRAFT_SUBJECT)
+    assert "\\Draft" in (stored.get("flags") or []), stored
+    fetched_draft = client.call_tool("mail_get", {"folder": "Drafts", "id": stored["id"]})[
+        "message"
+    ]
+    assert DRAFT_TEXT in fetched_draft.get("body_text", ""), fetched_draft
 
 
 def main() -> int:

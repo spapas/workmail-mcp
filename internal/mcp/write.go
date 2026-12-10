@@ -14,7 +14,9 @@ import (
 // Write tool inputs. Every write starts here and only freezes a validated
 // payload; nothing is executed until mail_confirm is called with the
 // returned pending ID.
-type sendRequestInput struct {
+
+// composeInput is shared by send and save-draft: both stage the same fields.
+type composeInput struct {
 	To         []string `json:"to,omitempty" jsonschema:"recipient email addresses"`
 	Cc         []string `json:"cc,omitempty" jsonschema:"cc recipient email addresses"`
 	Bcc        []string `json:"bcc,omitempty" jsonschema:"bcc recipient email addresses"`
@@ -64,19 +66,20 @@ type confirmOutput struct {
 	Kind    string                   `json:"kind"`
 	Summary string                   `json:"summary"`
 	Send    *maildomain.SendReceipt  `json:"send,omitempty"`
+	Draft   *maildomain.DraftReceipt `json:"draft,omitempty"`
 	Move    *maildomain.MoveResult   `json:"move,omitempty"`
 	Delete  *maildomain.DeleteResult `json:"delete,omitempty"`
 	Flags   *maildomain.FlagsResult  `json:"flags,omitempty"`
 }
 
-func (t toolSet) sendRequest(_ context.Context, _ *mcpsdk.CallToolRequest, in sendRequestInput) (*mcpsdk.CallToolResult, pendingOutput, error) {
+func (t toolSet) sendRequest(_ context.Context, _ *mcpsdk.CallToolRequest, in composeInput) (*mcpsdk.CallToolResult, pendingOutput, error) {
 	start := time.Now()
 	req := maildomain.SendRequest{
 		To: in.To, Cc: in.Cc, Bcc: in.Bcc,
 		Subject: in.Subject, BodyText: in.BodyText, BodyHTML: in.BodyHTML,
 		InReplyTo: in.InReplyTo, References: in.References,
 	}
-	if err := maildomain.ValidateSend(&req, t.cfg.MaxRecipients, t.cfg.MaxBodyBytes, 998); err != nil {
+	if err := maildomain.ValidateSend(&req, t.cfg.MaxRecipients, t.cfg.MaxBodyBytes, maildomain.MaxSubjectRunes); err != nil {
 		t.audit("mail_send_request", start, err)
 		return nil, pendingOutput{}, err
 	}
@@ -89,6 +92,28 @@ func (t toolSet) sendRequest(_ context.Context, _ *mcpsdk.CallToolRequest, in se
 	}
 	t.audit("mail_send_request", start, nil)
 	return nil, pendingOutput{PendingID: id, ExpiresAt: expiresAt.UTC().Format(time.RFC3339), Kind: maildomain.PendingKindSend, Summary: summary}, nil
+}
+
+func (t toolSet) saveDraftRequest(_ context.Context, _ *mcpsdk.CallToolRequest, in composeInput) (*mcpsdk.CallToolResult, pendingOutput, error) {
+	start := time.Now()
+	req := maildomain.DraftRequest{
+		To: in.To, Cc: in.Cc, Bcc: in.Bcc,
+		Subject: in.Subject, BodyText: in.BodyText, BodyHTML: in.BodyHTML,
+		InReplyTo: in.InReplyTo, References: in.References,
+	}
+	if err := maildomain.ValidateDraft(&req, t.cfg.MaxRecipients, t.cfg.MaxBodyBytes, maildomain.MaxSubjectRunes); err != nil {
+		t.audit("mail_save_draft_request", start, err)
+		return nil, pendingOutput{}, err
+	}
+	total := len(req.To) + len(req.Cc) + len(req.Bcc)
+	summary := fmt.Sprintf("save draft for %d recipient(s), subject %q", total, truncateRunes(req.Subject, 120))
+	id, expiresAt, err := t.pending.create(pendingPayload{Kind: maildomain.PendingKindSaveDraft, Summary: summary, Draft: &req})
+	if err != nil {
+		t.audit("mail_save_draft_request", start, err)
+		return nil, pendingOutput{}, err
+	}
+	t.audit("mail_save_draft_request", start, nil)
+	return nil, pendingOutput{PendingID: id, ExpiresAt: expiresAt.UTC().Format(time.RFC3339), Kind: maildomain.PendingKindSaveDraft, Summary: summary}, nil
 }
 
 func (t toolSet) moveRequest(_ context.Context, _ *mcpsdk.CallToolRequest, in moveRequestInput) (*mcpsdk.CallToolResult, pendingOutput, error) {
@@ -188,6 +213,18 @@ func (t toolSet) confirm(ctx context.Context, _ *mcpsdk.CallToolRequest, in conf
 			return nil, confirmOutput{}, err
 		}
 		return nil, confirmOutput{Kind: payload.Kind, Summary: payload.Summary, Send: &receipt}, nil
+	case maildomain.PendingKindSaveDraft:
+		if payload.Draft == nil {
+			err := fmt.Errorf("pending draft payload is missing")
+			t.audit("mail_confirm", start, err)
+			return nil, confirmOutput{}, err
+		}
+		receipt, err := t.writer.SaveDraft(ctx, *payload.Draft)
+		t.audit("mail_confirm_save_draft", start, err)
+		if err != nil {
+			return nil, confirmOutput{}, err
+		}
+		return nil, confirmOutput{Kind: payload.Kind, Summary: payload.Summary, Draft: &receipt}, nil
 	case maildomain.PendingKindMove:
 		if payload.Move == nil {
 			err := fmt.Errorf("pending move payload is missing")

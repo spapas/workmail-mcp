@@ -6,6 +6,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+from collections import deque
 from typing import Any
 
 EXPECTED_TOOLS = {
@@ -17,6 +19,7 @@ EXPECTED_TOOLS = {
     "mail_get_attachment",
     "mail_get_thread",
     "mail_send_request",
+    "mail_save_draft_request",
     "mail_move_request",
     "mail_delete_request",
     "mail_set_flags_request",
@@ -37,6 +40,19 @@ class MCPClient:
         if self._proc.stdin is None or self._proc.stdout is None or self._proc.stderr is None:
             raise RuntimeError("failed to open MCP stdio pipes")
 
+        # Drain stderr continuously: the server logs every tool call there, and
+        # a full pipe would block the server mid-request.
+        self._stderr: deque[str] = deque(maxlen=200)
+        threading.Thread(target=self._drain_stderr, daemon=True).start()
+
+    def _drain_stderr(self) -> None:
+        assert self._proc.stderr is not None
+        for line in self._proc.stderr:
+            self._stderr.append(line.decode("utf-8", errors="replace").rstrip())
+
+    def _stderr_tail(self) -> str:
+        return "\n".join(self._stderr)[-2000:]
+
     def close(self) -> None:
         if self._proc.poll() is None:
             self._proc.terminate()
@@ -56,8 +72,9 @@ class MCPClient:
 
         line = self._proc.stdout.readline()
         if not line:
-            stderr = self._proc.stderr.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"MCP server closed before response to {method}: {stderr}")
+            raise RuntimeError(
+                f"MCP server closed before response to {method}: {self._stderr_tail()}"
+            )
         response = json.loads(line.decode("utf-8"))
         if response.get("id") != request_id:
             raise AssertionError(f"response id mismatch for {method}: {response}")

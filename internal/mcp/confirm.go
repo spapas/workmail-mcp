@@ -18,6 +18,7 @@ type pendingPayload struct {
 	Kind    string
 	Summary string
 	Send    *maildomain.SendRequest
+	Draft   *maildomain.DraftRequest
 	Move    *maildomain.MoveRequest
 	Delete  *maildomain.DeleteRequest
 	Flags   *maildomain.FlagsRequest

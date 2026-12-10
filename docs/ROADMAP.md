@@ -17,12 +17,12 @@
 - [x] `doctor`, `doctor --latest-subject`, `token`, `version`, and help commands
 - [x] unit tests, formatting checks, and `go vet` in CI
 - [x] deterministic GreenMail IMAPS integration tests with trusted ephemeral TLS
-- [x] end-to-end MCP stdio regression coverage for all twelve tools (seven reads + two-phase write flow)
+- [x] end-to-end MCP stdio regression coverage for all thirteen tools (seven reads + two-phase write flow)
 - [x] automatic Windows/Linux binary artifacts
 - [x] tag-driven GitHub Release workflow with checksums
 - [x] client/security/architecture documentation
 - [x] basic smoke test against the owner's Zimbra server: TLS, authentication, folder listing, MCP initialize/tools list, and `mail_list_folders`
-- [x] two-phase write operations with mandatory confirmation: send (verified SMTP), move, delete, flag mutation (`mail_*_request` + `mail_confirm`, single-use expiring IDs, no direct write path)
+- [x] two-phase write operations with mandatory confirmation: send (verified SMTP), save draft (IMAP `APPEND` / JMAP `Email/set`), move, delete, flag mutation (`mail_*_request` + `mail_confirm`, single-use expiring IDs, no direct write path)
 - [x] JMAP backend (`WORKMAIL_BACKEND=jmap`) behind the same `mail.Service` / `mail.WriteService` interfaces, with id-based refs and `EmailSubmission` send
 - [x] deterministic JMAP MCP integration suite against an in-repo RFC 8620/8621 fixture (no Docker or network)
 

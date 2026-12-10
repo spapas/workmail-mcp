@@ -15,10 +15,11 @@ import (
 
 // Pending operation kinds. One kind per write capability.
 const (
-	PendingKindSend    = "send"
-	PendingKindMove    = "move"
-	PendingKindDelete  = "delete"
-	PendingKindSetFlag = "set_flags"
+	PendingKindSend      = "send"
+	PendingKindSaveDraft = "save_draft"
+	PendingKindMove      = "move"
+	PendingKindDelete    = "delete"
+	PendingKindSetFlag   = "set_flags"
 )
 
 // AllowedFlags is the bounded set of IMAP flags mutable through the write tools.
@@ -27,6 +28,9 @@ var AllowedFlags = []string{"\\Seen", "\\Flagged", "\\Answered", "\\Draft"}
 
 // maxIDChars caps In-Reply-To and each References entry (raw header bytes).
 const maxIDChars = 1024
+
+// MaxSubjectRunes caps subject headers (RFC 5322 line limit, conservative).
+const MaxSubjectRunes = 998
 
 // SendRequest is a bounded request to send one email message.
 type SendRequest struct {
@@ -45,6 +49,19 @@ type SendReceipt struct {
 	ToCount   int    `json:"to_count"`
 	CcCount   int    `json:"cc_count"`
 	BccCount  int    `json:"bcc_count"`
+	Subject   string `json:"subject,omitempty"`
+	MessageID string `json:"message_id,omitempty"`
+}
+
+// DraftRequest stores a composed message in the Drafts folder. A draft is an
+// unsent message, so it reuses the send payload shape.
+type DraftRequest = SendRequest
+
+// DraftReceipt is the result of a stored draft.
+type DraftReceipt struct {
+	Folder    string `json:"folder"`
+	UID       uint32 `json:"uid,omitempty"`
+	ID        string `json:"id,omitempty"`
 	Subject   string `json:"subject,omitempty"`
 	MessageID string `json:"message_id,omitempty"`
 }
@@ -98,6 +115,7 @@ type FlagsResult struct {
 // operation is created, and implementations must re-validate defensively.
 type WriteService interface {
 	SendMessage(ctx context.Context, req SendRequest) (SendReceipt, error)
+	SaveDraft(ctx context.Context, req DraftRequest) (DraftReceipt, error)
 	MoveMessage(ctx context.Context, req MoveRequest) (MoveResult, error)
 	DeleteMessage(ctx context.Context, req DeleteRequest) (DeleteResult, error)
 	SetFlags(ctx context.Context, req FlagsRequest) (FlagsResult, error)
@@ -141,12 +159,30 @@ func ParseAddresses(list []string) ([]string, error) {
 	return out, nil
 }
 
+// composeBody states whether the caller must provide a body.
+type composeBody int
+
+const (
+	bodyRequired composeBody = iota
+	bodyOptional
+)
+
 // ValidateSend checks a send request against bounded limits. maxRecipients
 // caps To+Cc+Bcc, maxBodyBytes caps BodyText+BodyHTML, maxSubjectRunes caps subject.
 func ValidateSend(req *SendRequest, maxRecipients int, maxBodyBytes int64, maxSubjectRunes int) error {
 	if len(req.To)+len(req.Cc)+len(req.Bcc) == 0 {
 		return errors.New("at least one recipient in to, cc, or bcc is required")
 	}
+	return validateCompose(req, maxRecipients, maxBodyBytes, maxSubjectRunes, bodyRequired)
+}
+
+// ValidateDraft checks a draft request against bounded limits. Drafts may omit
+// recipients, but must carry a subject or a body so a stored draft is usable.
+func ValidateDraft(req *DraftRequest, maxRecipients int, maxBodyBytes int64, maxSubjectRunes int) error {
+	return validateCompose(req, maxRecipients, maxBodyBytes, maxSubjectRunes, bodyOptional)
+}
+
+func validateCompose(req *SendRequest, maxRecipients int, maxBodyBytes int64, maxSubjectRunes int, body composeBody) error {
 	if len(req.To)+len(req.Cc)+len(req.Bcc) > maxRecipients {
 		return fmt.Errorf("recipient count exceeds limit %d", maxRecipients)
 	}
@@ -175,8 +211,12 @@ func ValidateSend(req *SendRequest, maxRecipients int, maxBodyBytes int64, maxSu
 	if int64(len(req.BodyText)+len(req.BodyHTML)) > maxBodyBytes {
 		return fmt.Errorf("body exceeds limit %d", maxBodyBytes)
 	}
-	if strings.TrimSpace(req.BodyText) == "" && strings.TrimSpace(req.BodyHTML) == "" {
+	emptyBody := strings.TrimSpace(req.BodyText) == "" && strings.TrimSpace(req.BodyHTML) == ""
+	if body == bodyRequired && emptyBody {
 		return errors.New("body_text or body_html is required")
+	}
+	if body == bodyOptional && emptyBody && strings.TrimSpace(req.Subject) == "" {
+		return errors.New("subject or body_text/body_html is required")
 	}
 	return nil
 }

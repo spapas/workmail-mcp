@@ -13,7 +13,7 @@ import (
 func (b *Backend) SendMessage(ctx context.Context, req maildomain.SendRequest) (maildomain.SendReceipt, error) {
 	ctx, cancel := context.WithTimeout(ctx, b.cfg.OperationTimeout)
 	defer cancel()
-	if err := maildomain.ValidateSend(&req, b.cfg.MaxRecipients, b.cfg.MaxBodyBytes, 998); err != nil {
+	if err := maildomain.ValidateSend(&req, b.cfg.MaxRecipients, b.cfg.MaxBodyBytes, maildomain.MaxSubjectRunes); err != nil {
 		return maildomain.SendReceipt{}, err
 	}
 
@@ -37,45 +37,7 @@ func (b *Backend) SendMessage(ctx context.Context, req maildomain.SendRequest) (
 		return maildomain.SendReceipt{}, err
 	}
 
-	create := map[string]any{
-		"mailboxIds": map[string]bool{drafts.ID: true},
-		"from":       []any{map[string]string{"email": sender}},
-		"subject":    req.Subject,
-	}
-	if len(req.To) > 0 {
-		create["to"] = addrs(req.To)
-	}
-
-	if len(req.Cc) > 0 {
-		create["cc"] = addrs(req.Cc)
-	}
-
-	if len(req.Bcc) > 0 {
-		create["bcc"] = addrs(req.Bcc)
-	}
-
-	bodyValues := map[string]any{}
-	if strings.TrimSpace(req.BodyText) != "" {
-		create["textBody"] = []any{map[string]string{"partId": "text", "type": "text/plain"}}
-		bodyValues["text"] = map[string]string{"value": req.BodyText}
-	}
-
-	if strings.TrimSpace(req.BodyHTML) != "" {
-		create["htmlBody"] = []any{map[string]string{"partId": "html", "type": "text/html"}}
-		bodyValues["html"] = map[string]string{"value": req.BodyHTML}
-	}
-
-	if len(bodyValues) > 0 {
-		create["bodyValues"] = bodyValues
-	}
-
-	if strings.TrimSpace(req.InReplyTo) != "" {
-		create["header:In-Reply-To"] = strings.TrimSpace(req.InReplyTo)
-	}
-
-	if len(req.References) > 0 {
-		create["header:References"] = strings.Join(req.References, " ")
-	}
+	create := draftEmail(req, sender, drafts.ID)
 
 	var created struct {
 		Created map[string]struct {
@@ -130,6 +92,103 @@ func (b *Backend) SendMessage(ctx context.Context, req maildomain.SendRequest) (
 		Subject:   req.Subject,
 		MessageID: msgID,
 	}, nil
+}
+
+// SaveDraft creates one message in the Drafts mailbox and keeps it there.
+// There is no EmailSubmission: a draft is stored, never delivered.
+func (b *Backend) SaveDraft(ctx context.Context, req maildomain.DraftRequest) (maildomain.DraftReceipt, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.cfg.OperationTimeout)
+	defer cancel()
+	if err := maildomain.ValidateDraft(&req, b.cfg.MaxRecipients, b.cfg.MaxBodyBytes, maildomain.MaxSubjectRunes); err != nil {
+		return maildomain.DraftReceipt{}, err
+	}
+
+	c, err := dial(ctx, b.cfg)
+	if err != nil {
+		return maildomain.DraftReceipt{}, err
+	}
+
+	drafts, err := b.mailboxByRole(ctx, c, "drafts")
+	if err != nil {
+		return maildomain.DraftReceipt{}, err
+	}
+
+	_, sender, err := b.resolveIdentity(ctx, c)
+	if err != nil {
+		return maildomain.DraftReceipt{}, err
+	}
+
+	create := draftEmail(req, sender, drafts.ID)
+	create["keywords"] = map[string]bool{"$draft": true}
+
+	var created struct {
+		Created map[string]struct {
+			ID string `json:"id"`
+		} `json:"created"`
+		NotCreated map[string]any `json:"notCreated"`
+	}
+	args := map[string]any{"accountId": c.account, "create": map[string]any{"draft": create}}
+	if err := c.first(ctx, "Email/set", args, &created); err != nil {
+		return maildomain.DraftReceipt{}, err
+	}
+
+	stored, ok := created.Created["draft"]
+	if !ok || stored.ID == "" {
+		return maildomain.DraftReceipt{}, fmt.Errorf("jmap Email/set created nothing: %+v", created.NotCreated)
+	}
+
+	return maildomain.DraftReceipt{
+		Folder:    drafts.Name,
+		ID:        stored.ID,
+		Subject:   req.Subject,
+		MessageID: b.createdMessageID(ctx, c, stored.ID),
+	}, nil
+}
+
+// draftEmail maps a composed message to a JMAP Email/set create payload bound
+// to one mailbox.
+func draftEmail(req maildomain.SendRequest, sender, mailboxID string) map[string]any {
+	create := map[string]any{
+		"mailboxIds": map[string]bool{mailboxID: true},
+		"from":       []any{map[string]string{"email": sender}},
+		"subject":    req.Subject,
+	}
+	if len(req.To) > 0 {
+		create["to"] = addrs(req.To)
+	}
+
+	if len(req.Cc) > 0 {
+		create["cc"] = addrs(req.Cc)
+	}
+
+	if len(req.Bcc) > 0 {
+		create["bcc"] = addrs(req.Bcc)
+	}
+
+	bodyValues := map[string]any{}
+	if strings.TrimSpace(req.BodyText) != "" {
+		create["textBody"] = []any{map[string]string{"partId": "text", "type": "text/plain"}}
+		bodyValues["text"] = map[string]string{"value": req.BodyText}
+	}
+
+	if strings.TrimSpace(req.BodyHTML) != "" {
+		create["htmlBody"] = []any{map[string]string{"partId": "html", "type": "text/html"}}
+		bodyValues["html"] = map[string]string{"value": req.BodyHTML}
+	}
+
+	if len(bodyValues) > 0 {
+		create["bodyValues"] = bodyValues
+	}
+
+	if strings.TrimSpace(req.InReplyTo) != "" {
+		create["header:In-Reply-To"] = strings.TrimSpace(req.InReplyTo)
+	}
+
+	if len(req.References) > 0 {
+		create["header:References"] = strings.Join(req.References, " ")
+	}
+
+	return create
 }
 
 // submit creates the EmailSubmission for a draft.

@@ -1,6 +1,6 @@
 # workmail-mcp
 
-`workmail-mcp` is a small, local, security-focused bridge between a mailbox (IMAPS, or JMAP over HTTPS) and MCP-capable AI clients. Reads are direct; every write (send, move, delete, flag mutation) requires a two-phase `mail_*_request` + `mail_confirm` confirmation.
+`workmail-mcp` is a small, local, security-focused bridge between a mailbox (IMAPS, or JMAP over HTTPS) and MCP-capable AI clients. Reads are direct; every write (send, save draft, move, delete, flag mutation) requires a two-phase `mail_*_request` + `mail_confirm` confirmation.
 
 The primary target is Windows. One binary supports:
 
@@ -9,10 +9,10 @@ The primary target is Windows. One binary supports:
 
 ## Security boundary
 
-Writes are two-phase only: `mail_send_request`, `mail_move_request`,
-`mail_delete_request`, and `mail_set_flags_request` freeze a validated
-operation, and `mail_confirm` executes it once by single-use expiring ID.
-There is no direct write path.
+Writes are two-phase only: `mail_send_request`, `mail_save_draft_request`,
+`mail_move_request`, `mail_delete_request`, and `mail_set_flags_request` freeze
+a validated operation, and `mail_confirm` executes it once by single-use
+expiring ID. There is no direct write path.
 
 The project deliberately does **not** implement:
 
@@ -36,6 +36,7 @@ See [SECURITY.md](SECURITY.md) for the threat model.
 | `mail_get_attachment` | One bounded attachment as base64 |
 | `mail_get_thread` | Bounded thread reconstruction using mail identifiers (including flags) |
 | `mail_send_request` | Stage an email send (frozen; needs `mail_confirm`) |
+| `mail_save_draft_request` | Stage saving a composed message in the Drafts folder (frozen; needs `mail_confirm`) |
 | `mail_move_request` | Stage moving one message to an existing folder (frozen; needs `mail_confirm`) |
 | `mail_delete_request` | Stage permanent delete of one message (frozen; needs `mail_confirm`) |
 | `mail_set_flags_request` | Stage a flag update, allowlisted flags only (frozen; needs `mail_confirm`) |
@@ -208,7 +209,7 @@ The examples assume the release binary is named `workmail-mcp-windows-amd64.exe`
 py -3 -c "import subprocess,json; p=subprocess.Popen(['workmail-mcp-windows-amd64.exe','stdio'],stdin=subprocess.PIPE,stdout=subprocess.PIPE); send=lambda x:(p.stdin.write(json.dumps(x,separators=(',',':')).encode()+b'\n'),p.stdin.flush()); send({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'manual-test','version':'1.0'}}}); print('INIT:',p.stdout.readline().decode().strip()); send({'jsonrpc':'2.0','method':'notifications/initialized','params':{}}); send({'jsonrpc':'2.0','id':2,'method':'tools/list','params':{}}); print('TOOLS:',p.stdout.readline().decode().strip()); p.stdin.close(); p.terminate()"
 ```
 
-A successful response should identify `workmail-mcp` and list all twelve tools
+A successful response should identify `workmail-mcp` and list all thirteen tools
 (seven reads plus the two-phase write flow):
 
 ```text
@@ -220,6 +221,7 @@ mail_get
 mail_get_attachment
 mail_get_thread
 mail_send_request
+mail_save_draft_request
 mail_move_request
 mail_delete_request
 mail_set_flags_request
@@ -321,7 +323,7 @@ It:
 - seeds four known messages, including an attachment and a two-message thread;
 - builds the real `workmail-mcp` binary;
 - verifies `doctor --latest-subject`;
-- drives the real binary over MCP `stdio` and exercises all twelve MCP tools: the seven reads plus the full two-phase write flow (flags, move, delete, send with `mail_confirm`).
+- drives the real binary over MCP `stdio` and exercises all thirteen MCP tools: the seven reads plus the full two-phase write flow (flags, move, delete, send, save draft with `mail_confirm`).
 
 On Linux, or in a Linux environment with Docker, Python 3, OpenSSL, and Go installed, run the same suite with:
 
@@ -339,7 +341,7 @@ A second deterministic suite drives the real binary over MCP `stdio` against an 
 bash scripts/integration-test-jmap.sh
 ```
 
-It verifies all twelve MCP tools with JMAP `id` refs (instead of `uid`), the full two-phase write flow, and the guardrails.
+It verifies all thirteen MCP tools with JMAP `id` refs (instead of `uid`), the full two-phase write flow, and the guardrails.
 
 The code is intentionally split so MCP handlers cannot issue raw IMAP commands or JMAP methods directly:
 

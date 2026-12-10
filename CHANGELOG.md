@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-10
+
+### Added
+
+- `mail_save_draft_request` plus `mail_confirm`: store a composed message in
+  the Drafts folder through the two-phase write flow. IMAP appends the message
+  with the `\Draft` flag (SPECIAL-USE `\Drafts`, otherwise a folder named
+  `Drafts`); JMAP creates it with `Email/set` and the `$draft` keyword.
+  Recipients and body are optional while composing, but a subject or body is
+  required.
+
+### Fixed
+
+- MCP integration harness now drains server stderr. Audit logs used to fill the
+  pipe buffer and stall the suite mid-request.
+
+### Changed
+
+- The 998-character subject cap is a shared `mail.MaxSubjectRunes` constant
+  instead of a literal repeated in every backend and tool.
+
 ## [0.5.1] - 2026-12-02
 
 ### Added

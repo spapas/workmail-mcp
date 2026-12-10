@@ -51,6 +51,31 @@ func TestValidateSendRejectsIDInjection(t *testing.T) {
 	}
 }
 
+func TestValidateDraft(t *testing.T) {
+	// A draft may have no recipients and no body, as long as one field says
+	// what it is about.
+	noRecipient := DraftRequest{Subject: "later"}
+	if err := ValidateDraft(&noRecipient, 50, 1<<20, MaxSubjectRunes); err != nil {
+		t.Fatalf("recipient-less draft rejected: %v", err)
+	}
+	subjectOnly := DraftRequest{To: []string{"a@example.com"}}
+	if err := ValidateDraft(&subjectOnly, 50, 1<<20, MaxSubjectRunes); err == nil {
+		t.Fatal("expected empty subject and body error")
+	}
+	bad := DraftRequest{To: []string{"not-an-email"}, Subject: "x"}
+	if err := ValidateDraft(&bad, 50, 1<<20, MaxSubjectRunes); err == nil {
+		t.Fatal("expected address error")
+	}
+	big := DraftRequest{Subject: "x", BodyText: strings.Repeat("x", 100)}
+	if err := ValidateDraft(&big, 50, 10, MaxSubjectRunes); err == nil {
+		t.Fatal("expected body limit error")
+	}
+	inject := DraftRequest{Subject: "a\r\nBcc: x@example.com", BodyText: "x"}
+	if err := ValidateDraft(&inject, 50, 1<<20, MaxSubjectRunes); err == nil {
+		t.Fatal("expected subject injection error")
+	}
+}
+
 func TestNormalizeFlags(t *testing.T) {
 	add, remove, err := NormalizeFlags([]string{"seen", "\\Flagged"}, []string{"draft"})
 	if err != nil {

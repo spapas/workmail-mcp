@@ -26,6 +26,10 @@ import (
 
 var _ maildomain.WriteService = (*Backend)(nil)
 
+// draftsFolderName is the drafts folder used when the server advertises no
+// SPECIAL-USE \Drafts mailbox.
+const draftsFolderName = "Drafts"
+
 // SendMessage builds a bounded MIME message and delivers it over verified SMTP.
 func (b *Backend) SendMessage(ctx context.Context, req maildomain.SendRequest) (maildomain.SendReceipt, error) {
 	ctx, cancel := context.WithTimeout(ctx, b.cfg.OperationTimeout)
@@ -33,7 +37,7 @@ func (b *Backend) SendMessage(ctx context.Context, req maildomain.SendRequest) (
 	if err := b.cfg.ValidateSMTP(); err != nil {
 		return maildomain.SendReceipt{}, err
 	}
-	if err := maildomain.ValidateSend(&req, b.cfg.MaxRecipients, b.cfg.MaxBodyBytes, 998); err != nil {
+	if err := maildomain.ValidateSend(&req, b.cfg.MaxRecipients, b.cfg.MaxBodyBytes, maildomain.MaxSubjectRunes); err != nil {
 		return maildomain.SendReceipt{}, err
 	}
 	raw, msgID, err := buildSendBytes(b.cfg.SMTPFrom, req)
@@ -50,6 +54,72 @@ func (b *Backend) SendMessage(ctx context.Context, req maildomain.SendRequest) (
 		Subject:   req.Subject,
 		MessageID: msgID,
 	}, nil
+}
+
+// SaveDraft appends one composed message to the Drafts folder with the \Draft
+// flag. APPEND never leaves the mailbox, so no SMTP settings are needed.
+func (b *Backend) SaveDraft(ctx context.Context, req maildomain.DraftRequest) (maildomain.DraftReceipt, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.cfg.OperationTimeout)
+	defer cancel()
+	if err := maildomain.ValidateDraft(&req, b.cfg.MaxRecipients, b.cfg.MaxBodyBytes, maildomain.MaxSubjectRunes); err != nil {
+		return maildomain.DraftReceipt{}, err
+	}
+	raw, msgID, err := buildMessageBytes(b.cfg.SMTPFrom, req, keepBccHeader)
+	if err != nil {
+		return maildomain.DraftReceipt{}, err
+	}
+	c, cleanup, err := b.connect(ctx)
+	if err != nil {
+		return maildomain.DraftReceipt{}, err
+	}
+	defer cleanup()
+	folder, err := draftsFolder(c)
+	if err != nil {
+		return maildomain.DraftReceipt{}, err
+	}
+
+	// APPEND streams the literal, then the server answers with its UID.
+	cmd := c.Append(folder, int64(len(raw)), &imapv2.AppendOptions{Flags: []imapv2.Flag{imapv2.FlagDraft}})
+	if _, err := cmd.Write(raw); err != nil {
+		_ = cmd.Close()
+		return maildomain.DraftReceipt{}, fmt.Errorf("append draft: %w", err)
+	}
+	if err := cmd.Close(); err != nil {
+		return maildomain.DraftReceipt{}, fmt.Errorf("append draft: %w", err)
+	}
+	data, err := cmd.Wait()
+	if err != nil {
+		return maildomain.DraftReceipt{}, fmt.Errorf("append draft: %w", err)
+	}
+	return maildomain.DraftReceipt{Folder: folder, UID: uint32(data.UID), Subject: req.Subject, MessageID: msgID}, nil
+}
+
+// draftsFolder resolves the drafts mailbox: SPECIAL-USE \Drafts first, then a
+// folder literally named Drafts (servers without SPECIAL-USE).
+func draftsFolder(c *imapclient.Client) (string, error) {
+	items, err := c.List("", "*", &imapv2.ListOptions{ReturnSpecialUse: true}).Collect()
+	if err != nil {
+		// Servers without LIST-EXTENDED reject RETURN options: retry plainly.
+		items, err = c.List("", "*", nil).Collect()
+		if err != nil {
+			return "", fmt.Errorf("list folders: %w", err)
+		}
+	}
+	fallback := ""
+	for _, item := range items {
+		for _, attr := range item.Attrs {
+			if attr == imapv2.MailboxAttrDrafts {
+				return item.Mailbox, nil
+			}
+		}
+		if strings.EqualFold(item.Mailbox, draftsFolderName) {
+			fallback = item.Mailbox
+		}
+	}
+	if fallback != "" {
+		return fallback, nil
+	}
+	return "", errors.New("server has no Drafts folder")
 }
 
 // MoveMessage moves one message to another existing folder.
@@ -232,10 +302,25 @@ func isLoopbackHost(host string) bool {
 	return ip.IsLoopback()
 }
 
-// buildSendBytes renders a bounded RFC 5322 message. Bodies are trusted here
+// bccHeader controls whether Bcc survives into the rendered headers. Sends
+// deliver Bcc through the SMTP envelope only; stored drafts keep it so the
+// user's mail client can show and later strip it.
+type bccHeader int
+
+const (
+	omitBccHeader bccHeader = iota
+	keepBccHeader
+)
+
+// buildSendBytes renders a bounded RFC 5322 message for SMTP delivery.
+func buildSendBytes(from string, req maildomain.SendRequest) ([]byte, string, error) {
+	return buildMessageBytes(from, req, omitBccHeader)
+}
+
+// buildMessageBytes renders a bounded RFC 5322 message. Bodies are trusted here
 // only as transport bytes: callers and clients must still treat mailbox
 // content as untrusted data on the way back in.
-func buildSendBytes(from string, req maildomain.SendRequest) ([]byte, string, error) {
+func buildMessageBytes(from string, req maildomain.SendRequest, bcc bccHeader) ([]byte, string, error) {
 	fromAddr, err := mail.ParseAddress(from)
 	if err != nil {
 		return nil, "", fmt.Errorf("invalid from address: %w", err)
@@ -248,7 +333,7 @@ func buildSendBytes(from string, req maildomain.SendRequest) ([]byte, string, er
 	if err != nil {
 		return nil, "", err
 	}
-	bcc, err := maildomain.ParseAddresses(req.Bcc)
+	bccList, err := maildomain.ParseAddresses(req.Bcc)
 	if err != nil {
 		return nil, "", err
 	}
@@ -260,6 +345,9 @@ func buildSendBytes(from string, req maildomain.SendRequest) ([]byte, string, er
 	}
 	if len(cc) > 0 {
 		sb.WriteString("Cc: " + strings.Join(cc, ", ") + "\r\n")
+	}
+	if bcc == keepBccHeader && len(bccList) > 0 {
+		sb.WriteString("Bcc: " + strings.Join(bccList, ", ") + "\r\n")
 	}
 	sb.WriteString("Subject: " + mime.QEncoding.Encode("utf-8", req.Subject) + "\r\n")
 	sb.WriteString("Date: " + time.Now().Format(time.RFC1123Z) + "\r\n")
@@ -284,7 +372,6 @@ func buildSendBytes(from string, req maildomain.SendRequest) ([]byte, string, er
 	} else {
 		sb.WriteString("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + req.BodyText + "\r\n")
 	}
-	_ = bcc // BCC recipients receive the message via envelope only, never via headers.
 	return []byte(sb.String()), msgID, nil
 }
 

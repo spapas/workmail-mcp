@@ -195,6 +195,8 @@ class Store:
             mailboxIds={key: True for key, on in (fields.get("mailboxIds") or {}).items() if on},
             to=fields.get("to") or [],
             cc=fields.get("cc") or [],
+            bcc=fields.get("bcc") or [],
+            keywords=fields.get("keywords") or {},
             subject=fields.get("subject") or "",
             textBody=fields.get("textBody") or [],
             htmlBody=fields.get("htmlBody") or [],

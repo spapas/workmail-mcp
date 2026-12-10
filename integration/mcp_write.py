@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Two-phase write flow over MCP stdio against GreenMail.
 
-Runs after mcp_smoke.py (read suite). Exercises all five write tools:
+Runs after mcp_smoke.py (read suite). Exercises all six write tools:
 mail_*_request to freeze an operation, mail_confirm to execute it once.
 Also asserts the guardrails: input validation rejects bad payloads before
 anything is frozen, confirmation IDs are single-use, and unknown IDs fail.
@@ -21,6 +21,8 @@ from mcp_smoke import MCPClient, exact_subject
 
 SEND_SUBJECT = "Integration send via confirm"
 SEND_MARKER = "send-via-confirm body marker"
+DRAFT_SUBJECT = "Integration draft via confirm"
+DRAFT_MARKER = "draft-via-confirm body marker"
 
 
 def raw_call(client: MCPClient, name: str, arguments: dict) -> dict:
@@ -124,6 +126,8 @@ def main() -> int:
         try:
             typ, _ = imap.create("Archive")
             assert typ == "OK", typ
+            typ, _ = imap.create("Drafts")
+            assert typ == "OK", typ
         finally:
             imap.logout()
         reply = exact_subject(search(client, "INBOX", "Re: Integration thread"), "Re: Integration thread")
@@ -200,8 +204,29 @@ def main() -> int:
         )["message"]
         assert SEND_MARKER in fetched.get("body_text", ""), fetched
 
+        # --- draft: freeze then confirm once, stored in Drafts with \Draft ---
+        pending = client.call_tool(
+            "mail_save_draft_request",
+            {"subject": DRAFT_SUBJECT, "body_text": f"{DRAFT_MARKER}\n"},
+        )
+        assert pending["kind"] == "save_draft", pending
+        assert DRAFT_MARKER not in str(pending), pending
+        confirmed = client.call_tool("mail_confirm", {"pending_id": pending["pending_id"]})
+        draft = confirmed.get("draft") or {}
+        assert draft.get("folder") == "Drafts" and draft.get("uid"), confirmed
+        expect_error(
+            raw_call(client, "mail_confirm", {"pending_id": pending["pending_id"]}),
+            "reused draft confirmation",
+        )
+        stored = exact_subject(search(client, "Drafts", DRAFT_SUBJECT), DRAFT_SUBJECT)
+        assert "\\Draft" in (stored.get("flags") or []), stored
+        fetched_draft = client.call_tool(
+            "mail_get", {"folder": "Drafts", "uid": int(stored["uid"])}
+        )["message"]
+        assert DRAFT_MARKER in fetched_draft.get("body_text", ""), fetched_draft
+
         print("OK: MCP write integration suite passed")
-        print("OK: request+confirm for flags, move, delete, and send passed, guardrails held")
+        print("OK: request+confirm for flags, move, delete, send, and draft passed, guardrails held")
         return 0
     finally:
         client.close()

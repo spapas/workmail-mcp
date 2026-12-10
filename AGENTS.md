@@ -60,6 +60,7 @@ Read tools (direct):
 Write tools (two-phase only — `mail_*_request` freezes, `mail_confirm` executes once):
 
 - `mail_send_request`
+- `mail_save_draft_request`
 - `mail_move_request`
 - `mail_delete_request`
 - `mail_set_flags_request`

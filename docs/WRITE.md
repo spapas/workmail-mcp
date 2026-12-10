@@ -1,9 +1,9 @@
 # Write operations (two-phase confirmation)
 
-Owner decision (October 2026): the bridge is no longer read-only. All four
-write capabilities — send, move, delete, flag mutation — are available through
-MCP, but **every write requires a confirmation step, always**. There is no
-direct (single-call) write path.
+Owner decision (October 2026): the bridge is no longer read-only. All five
+write capabilities — send, save draft, move, delete, flag mutation — are
+available through MCP, but **every write requires a confirmation step, always**.
+There is no direct (single-call) write path.
 
 ## Flow
 
@@ -29,6 +29,7 @@ Rules:
 | Tool | Effect |
 | --- | --- |
 | `mail_send_request` | Stage an email send (To/Cc/Bcc, subject, text/HTML body) |
+| `mail_save_draft_request` | Stage storing a composed message in the Drafts folder; recipients and body are optional |
 | `mail_move_request` | Stage moving one message to an existing folder |
 | `mail_delete_request` | Stage permanent delete of one message |
 | `mail_set_flags_request` | Stage flag update; allowlist: `\Seen`, `\Flagged`, `\Answered`, `\Draft` (`\Deleted` rejected — use the delete flow) |
@@ -43,6 +44,9 @@ IMAP backend:
 
 - Move/delete/flags use IMAPS with a `ReadOnly: false` SELECT, only inside the
   confirm step. Read paths still select `ReadOnly: true`.
+- Save draft uses IMAP `APPEND` to the drafts mailbox with the `\Draft` flag:
+  the `\Drafts` SPECIAL-USE mailbox when advertised, otherwise a folder named
+  `Drafts`. The Bcc header is stored so the draft round-trips to a mail client.
 - Send uses SMTP with verified TLS: implicit TLS on port 465, otherwise
   mandatory STARTTLS. TLS 1.2+, hostname verification, no bypass, except
   loopback test delivery without AUTH (GreenMail).
@@ -56,6 +60,8 @@ JMAP backend (`WORKMAIL_BACKEND=jmap`):
   flags patch keywords (`$seen`, `$flagged`, `$answered`, `$draft`).
 - Send creates a draft in the Drafts mailbox, submits it with
   `EmailSubmission` (the envelope carries Bcc), then files the draft in Sent.
+- Save draft creates an `Email/set` entry in the drafts mailbox with the
+  `$draft` keyword and never submits it.
 - `WORKMAIL_SMTP_*` is unused.
 
 ## Limits
@@ -63,6 +69,7 @@ JMAP backend (`WORKMAIL_BACKEND=jmap`):
 - Recipients: `WORKMAIL_MAX_RECIPIENTS` (default 50, max 100).
 - Bodies: bounded by `WORKMAIL_MAX_BODY_BYTES`; subject capped at 998 chars,
   control characters rejected (header-injection safe).
+- Drafts: recipients optional, but subject or body required; same bounds as send.
 - Flags: allowlisted, Add/Remove conflicts rejected.
 - Folders/destination: trimmed, max 1024 chars, control characters rejected.
 - Every operation runs under `WORKMAIL_OPERATION_TIMEOUT`.

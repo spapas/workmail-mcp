@@ -13,6 +13,7 @@ import (
 
 type fakeWriter struct {
 	sent    []maildomain.SendRequest
+	drafts  []maildomain.DraftRequest
 	moved   []maildomain.MoveRequest
 	deleted []maildomain.DeleteRequest
 	flagged []maildomain.FlagsRequest
@@ -21,6 +22,11 @@ type fakeWriter struct {
 func (f *fakeWriter) SendMessage(_ context.Context, req maildomain.SendRequest) (maildomain.SendReceipt, error) {
 	f.sent = append(f.sent, req)
 	return maildomain.SendReceipt{ToCount: len(req.To), Subject: req.Subject, MessageID: "<test@example.com>"}, nil
+}
+
+func (f *fakeWriter) SaveDraft(_ context.Context, req maildomain.DraftRequest) (maildomain.DraftReceipt, error) {
+	f.drafts = append(f.drafts, req)
+	return maildomain.DraftReceipt{Folder: "Drafts", UID: 7, Subject: req.Subject, MessageID: "<draft@example.com>"}, nil
 }
 
 func (f *fakeWriter) MoveMessage(_ context.Context, req maildomain.MoveRequest) (maildomain.MoveResult, error) {
@@ -52,7 +58,7 @@ func TestSendRequestConfirmFlow(t *testing.T) {
 	ts, w := testToolSet()
 	ctx := context.Background()
 	req := &mcpsdk.CallToolRequest{}
-	_, pending, err := ts.sendRequest(ctx, req, sendRequestInput{To: []string{"a@example.com"}, Subject: "hi", BodyText: "hello"})
+	_, pending, err := ts.sendRequest(ctx, req, composeInput{To: []string{"a@example.com"}, Subject: "hi", BodyText: "hello"})
 	if err != nil {
 		t.Fatalf("sendRequest failed: %v", err)
 	}
@@ -71,6 +77,39 @@ func TestSendRequestConfirmFlow(t *testing.T) {
 	}
 	if _, _, err := ts.confirm(ctx, req, confirmInput{PendingID: pending.PendingID}); err == nil {
 		t.Fatal("second confirm must fail (single-use)")
+	}
+}
+
+func TestSaveDraftRequestConfirmFlow(t *testing.T) {
+	ts, w := testToolSet()
+	ctx := context.Background()
+	req := &mcpsdk.CallToolRequest{}
+
+	// Drafts may omit recipients: composing in stages is the point.
+	_, pending, err := ts.saveDraftRequest(ctx, req, composeInput{Subject: "wip", BodyText: "half done"})
+	if err != nil {
+		t.Fatalf("saveDraftRequest failed: %v", err)
+	}
+	if pending.Kind != maildomain.PendingKindSaveDraft {
+		t.Fatalf("unexpected kind: %+v", pending)
+	}
+	if len(w.drafts) != 0 {
+		t.Fatal("request step must not store a draft")
+	}
+	_, out, err := ts.confirm(ctx, req, confirmInput{PendingID: pending.PendingID})
+	if err != nil {
+		t.Fatalf("confirm failed: %v", err)
+	}
+	if out.Draft == nil || len(w.drafts) != 1 || w.drafts[0].Subject != "wip" {
+		t.Fatalf("confirm did not store the draft: %+v", out)
+	}
+	if _, _, err := ts.confirm(ctx, req, confirmInput{PendingID: pending.PendingID}); err == nil {
+		t.Fatal("second confirm must fail (single-use)")
+	}
+
+	// An empty draft is rejected before anything is frozen.
+	if _, _, err := ts.saveDraftRequest(ctx, req, composeInput{}); err == nil {
+		t.Fatal("expected empty draft rejection")
 	}
 }
 
