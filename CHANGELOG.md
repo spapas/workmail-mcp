@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-14
+
+### Changed
+
+- Bump Go toolchain to 1.27.5 to clear four standard-library advisories.
+- Bump `modelcontextprotocol/go-sdk` to v1.9.1, `go-imap/v2` to
+  v2.0.0-beta.10, `jsonschema-go` to v0.4.4, `x/sys` to v0.51.0, and
+  `x/text` to v0.45.0.
+
 ## [0.6.0] - 2026-12-10
 
 ### Added
