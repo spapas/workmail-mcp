@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,11 +15,18 @@ import (
 	maildomain "github.com/spapas/workmail-mcp/internal/mail"
 )
 
+type uploadRecord struct {
+	path        string
+	contentType string
+	data        []byte
+}
+
 // fakeJMAP answers JMAP calls with canned Stalwart-flavored data.
 type fakeJMAP struct {
 	t          *testing.T
 	blobData   []byte
 	lastCreate map[string]any
+	uploads    []uploadRecord
 }
 
 func (f *fakeJMAP) session(w http.ResponseWriter, r *http.Request) {
@@ -33,6 +41,28 @@ func (f *fakeJMAP) session(w http.ResponseWriter, r *http.Request) {
 		"primaryAccounts": map[string]any{"urn:ietf:params:jmap:mail": "a1"},
 		"username":        "user",
 		"apiUrl":          "http://" + r.Host + "/jmap/",
+		"uploadUrl":       "http://" + r.Host + "/upload/{accountId}",
+	})
+}
+
+func (f *fakeJMAP) upload(w http.ResponseWriter, r *http.Request) {
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	f.uploads = append(f.uploads, uploadRecord{
+		path:        r.URL.Path,
+		contentType: r.Header.Get("Content-Type"),
+		data:        data,
+	})
+
+	json.NewEncoder(w).Encode(map[string]any{
+		"accountId": "a1",
+		"blobId":    "up-1",
+		"type":      r.Header.Get("Content-Type"),
+		"size":      len(data),
 	})
 }
 
@@ -218,6 +248,7 @@ func newTestBackend(t *testing.T, tweakFake func(*fakeJMAP), tweakCfg func(*conf
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/jmap", f.session)
 	mux.HandleFunc("/jmap/", f.call)
+	mux.HandleFunc("/upload/", f.upload)
 	srv := httptest.NewServer(mux)
 	cfg := config.Config{
 		Backend:            "jmap",
@@ -412,6 +443,45 @@ func TestGetThread(t *testing.T) {
 	}
 }
 
+func TestSendUploadsAttachments(t *testing.T) {
+	b, f, done := newTestBackend(t, nil, nil)
+	defer done()
+	receipt, err := b.SendMessage(t.Context(), maildomain.SendRequest{
+		To:       []string{"user@example.test"},
+		Subject:  "with file",
+		BodyText: "hello",
+		Attachments: []maildomain.OutgoingAttachment{
+			{Filename: "note.txt", ContentType: "text/plain", Data: []byte("file marker")},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if receipt.Attachments != 1 || len(f.uploads) != 1 {
+		t.Fatalf("unexpected upload receipt: %+v uploads=%+v", receipt, f.uploads)
+	}
+
+	if f.uploads[0].path != "/upload/a1" || f.uploads[0].contentType != "text/plain" || string(f.uploads[0].data) != "file marker" {
+		t.Fatalf("unexpected upload: %+v", f.uploads[0])
+	}
+
+	draft, ok := f.lastCreate["draft"].(map[string]any)
+	if !ok {
+		t.Fatalf("no draft create recorded: %+v", f.lastCreate)
+	}
+
+	parts, ok := draft["attachments"].([]any)
+	if !ok || len(parts) != 1 {
+		t.Fatalf("draft attachments missing: %+v", draft)
+	}
+
+	part, ok := parts[0].(map[string]any)
+	if !ok || part["blobId"] != "up-1" || part["type"] != "text/plain" || part["name"] != "note.txt" || part["disposition"] != "attachment" {
+		t.Fatalf("unexpected attachment part: %+v", parts[0])
+	}
+}
+
 func TestSendFlow(t *testing.T) {
 	b, done := testBackend(t)
 	defer done()
@@ -503,6 +573,18 @@ func TestRewriteAPIHostKeepsConfiguredServer(t *testing.T) {
 	got = rewriteAPIHost("http://127.0.0.1:8080/jmap", "https://mail.example.test/jmap/")
 	if got != "http://127.0.0.1:8080/jmap/" {
 		t.Fatalf("unexpected api url: %q", got)
+	}
+}
+
+func TestRewriteTemplateHost(t *testing.T) {
+	got := rewriteTemplateHost("http://127.0.0.1:8080", "https://mail.example.test/upload/{accountId}")
+	if got != "http://127.0.0.1:8080/upload/{accountId}" {
+		t.Fatalf("unexpected upload template: %q", got)
+	}
+
+	got = rewriteTemplateHost("https://mail.example.test", "https://other.test/upload/{accountId}")
+	if got != "https://mail.example.test/upload/{accountId}" {
+		t.Fatalf("unexpected upload template: %q", got)
 	}
 }
 

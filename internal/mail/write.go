@@ -7,8 +7,10 @@ package mail
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"mime"
 	"net/mail"
 	"strings"
 )
@@ -32,25 +34,40 @@ const maxIDChars = 1024
 // MaxSubjectRunes caps subject headers (RFC 5322 line limit, conservative).
 const MaxSubjectRunes = 998
 
+// MaxAttachments caps the number of files attached to one send or draft.
+const MaxAttachments = 10
+
+// DefaultAttachmentType is the media type used when a caller omits content_type.
+const DefaultAttachmentType = "application/octet-stream"
+
+// OutgoingAttachment is one file attached to a send or draft request.
+type OutgoingAttachment struct {
+	Filename    string
+	ContentType string
+	Data        []byte
+}
+
 // SendRequest is a bounded request to send one email message.
 type SendRequest struct {
-	To         []string
-	Cc         []string
-	Bcc        []string
-	Subject    string
-	BodyText   string
-	BodyHTML   string
-	InReplyTo  string
-	References []string
+	To          []string
+	Cc          []string
+	Bcc         []string
+	Subject     string
+	BodyText    string
+	BodyHTML    string
+	InReplyTo   string
+	References  []string
+	Attachments []OutgoingAttachment
 }
 
 // SendReceipt is the result of an executed send.
 type SendReceipt struct {
-	ToCount   int    `json:"to_count"`
-	CcCount   int    `json:"cc_count"`
-	BccCount  int    `json:"bcc_count"`
-	Subject   string `json:"subject,omitempty"`
-	MessageID string `json:"message_id,omitempty"`
+	ToCount     int    `json:"to_count"`
+	CcCount     int    `json:"cc_count"`
+	BccCount    int    `json:"bcc_count"`
+	Attachments int    `json:"attachments,omitempty"`
+	Subject     string `json:"subject,omitempty"`
+	MessageID   string `json:"message_id,omitempty"`
 }
 
 // DraftRequest stores a composed message in the Drafts folder. A draft is an
@@ -59,11 +76,12 @@ type DraftRequest = SendRequest
 
 // DraftReceipt is the result of a stored draft.
 type DraftReceipt struct {
-	Folder    string `json:"folder"`
-	UID       uint32 `json:"uid,omitempty"`
-	ID        string `json:"id,omitempty"`
-	Subject   string `json:"subject,omitempty"`
-	MessageID string `json:"message_id,omitempty"`
+	Folder      string `json:"folder"`
+	UID         uint32 `json:"uid,omitempty"`
+	ID          string `json:"id,omitempty"`
+	Attachments int    `json:"attachments,omitempty"`
+	Subject     string `json:"subject,omitempty"`
+	MessageID   string `json:"message_id,omitempty"`
 }
 
 // MoveRequest moves one message to another existing folder.
@@ -168,21 +186,22 @@ const (
 )
 
 // ValidateSend checks a send request against bounded limits. maxRecipients
-// caps To+Cc+Bcc, maxBodyBytes caps BodyText+BodyHTML, maxSubjectRunes caps subject.
-func ValidateSend(req *SendRequest, maxRecipients int, maxBodyBytes int64, maxSubjectRunes int) error {
+// caps To+Cc+Bcc, maxBodyBytes caps BodyText+BodyHTML, maxAttachmentBytes caps
+// each attachment and their combined size, maxSubjectRunes caps subject.
+func ValidateSend(req *SendRequest, maxRecipients int, maxBodyBytes, maxAttachmentBytes int64, maxSubjectRunes int) error {
 	if len(req.To)+len(req.Cc)+len(req.Bcc) == 0 {
 		return errors.New("at least one recipient in to, cc, or bcc is required")
 	}
-	return validateCompose(req, maxRecipients, maxBodyBytes, maxSubjectRunes, bodyRequired)
+	return validateCompose(req, maxRecipients, maxBodyBytes, maxAttachmentBytes, maxSubjectRunes, bodyRequired)
 }
 
 // ValidateDraft checks a draft request against bounded limits. Drafts may omit
 // recipients, but must carry a subject or a body so a stored draft is usable.
-func ValidateDraft(req *DraftRequest, maxRecipients int, maxBodyBytes int64, maxSubjectRunes int) error {
-	return validateCompose(req, maxRecipients, maxBodyBytes, maxSubjectRunes, bodyOptional)
+func ValidateDraft(req *DraftRequest, maxRecipients int, maxBodyBytes, maxAttachmentBytes int64, maxSubjectRunes int) error {
+	return validateCompose(req, maxRecipients, maxBodyBytes, maxAttachmentBytes, maxSubjectRunes, bodyOptional)
 }
 
-func validateCompose(req *SendRequest, maxRecipients int, maxBodyBytes int64, maxSubjectRunes int, body composeBody) error {
+func validateCompose(req *SendRequest, maxRecipients int, maxBodyBytes, maxAttachmentBytes int64, maxSubjectRunes int, body composeBody) error {
 	if len(req.To)+len(req.Cc)+len(req.Bcc) > maxRecipients {
 		return fmt.Errorf("recipient count exceeds limit %d", maxRecipients)
 	}
@@ -218,7 +237,100 @@ func validateCompose(req *SendRequest, maxRecipients int, maxBodyBytes int64, ma
 	if body == bodyOptional && emptyBody && strings.TrimSpace(req.Subject) == "" {
 		return errors.New("subject or body_text/body_html is required")
 	}
+	if err := checkAttachments(req.Attachments, maxAttachmentBytes); err != nil {
+		return err
+	}
 	return nil
+}
+
+// checkAttachments validates each outgoing attachment and caps both the
+// per-file and combined payload at maxBytes.
+func checkAttachments(list []OutgoingAttachment, maxBytes int64) error {
+	if len(list) > MaxAttachments {
+		return fmt.Errorf("attachment count exceeds limit %d", MaxAttachments)
+	}
+
+	var total int64
+	for _, att := range list {
+		if err := checkAttachment(att); err != nil {
+			return err
+		}
+
+		size := int64(len(att.Data))
+		if size > maxBytes {
+			return fmt.Errorf("attachment %q exceeds limit %d", att.Filename, maxBytes)
+		}
+
+		total += size
+		if total > maxBytes {
+			return fmt.Errorf("attachments exceed combined limit %d", maxBytes)
+		}
+	}
+
+	return nil
+}
+
+func checkAttachment(att OutgoingAttachment) error {
+	name := strings.TrimSpace(att.Filename)
+	if name == "" || len(name) > 255 {
+		return errors.New("attachment filename is required and must be at most 255 bytes")
+	}
+
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' {
+			return fmt.Errorf("attachment filename %q contains invalid characters", att.Filename)
+		}
+	}
+
+	raw := strings.TrimSpace(att.ContentType)
+	if raw == "" {
+		return nil
+	}
+
+	if len(raw) > 255 {
+		return fmt.Errorf("attachment %q content_type exceeds 255 bytes", name)
+	}
+
+	ct, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return fmt.Errorf("attachment %q has invalid content_type: %w", name, err)
+	}
+
+	if strings.HasPrefix(strings.ToLower(ct), "multipart/") {
+		return fmt.Errorf("attachment %q content_type cannot be multipart", name)
+	}
+
+	return nil
+}
+
+// AttachmentMediaType returns the base media type used on the wire,
+// falling back to DefaultAttachmentType.
+func AttachmentMediaType(raw string) string {
+	ct, _, err := mime.ParseMediaType(strings.TrimSpace(raw))
+	if err != nil || ct == "" {
+		return DefaultAttachmentType
+	}
+
+	return ct
+}
+
+// DecodeAttachment decodes one base64 attachment payload bounded by maxBytes.
+func DecodeAttachment(dataBase64 string, maxBytes int64) ([]byte, error) {
+	raw := strings.TrimSpace(dataBase64)
+	if int64(len(raw)) > int64(base64.StdEncoding.EncodedLen(int(maxBytes))) {
+		return nil, fmt.Errorf("attachment exceeds limit %d", maxBytes)
+	}
+
+	data, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, fmt.Errorf("attachment data_base64: %w", err)
+	}
+
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("attachment exceeds limit %d", maxBytes)
+	}
+
+	return data, nil
 }
 
 // checkMsgIDs rejects header injection via In-Reply-To/References.

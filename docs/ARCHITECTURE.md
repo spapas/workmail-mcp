@@ -31,7 +31,7 @@ OpenAI Secure MCP Tunnel -> localhost HTTP / bearer -+
 2. **MCP is not the authorization boundary.** Human confirmation is: every write runs as `mail_*_request` (freeze) + `mail_confirm` (execute once); no direct write path exists.
 3. **HTTP is local-only.** Configuration validation rejects anything other than loopback IP addresses.
 4. **IMAP/SMTP are encrypted and verified.** Implicit TLS uses hostname/certificate verification and TLS 1.2 or newer; SMTP on other ports requires STARTTLS, except loopback test delivery without AUTH. JMAP uses verified HTTPS; plain HTTP is accepted only for loopback hosts, and the advertised `apiUrl` host is replaced with the configured one.
-5. **Resource usage is bounded.** Search result count, query length, raw message size, body size, attachment size, thread size, and operation duration have configurable hard limits.
+5. **Resource usage is bounded.** Search result count, query length, raw message size, body size, attachment size, attachment count, combined outgoing attachment size, thread size, and operation duration have hard limits.
 
 ## JMAP backend
 
@@ -40,8 +40,10 @@ verified against Stalwart) behind the same `mail.Service` /
 `mail.WriteService` interfaces, so the MCP tools are unchanged.
 Message identity is the server-issued `id` used in place of `uid`;
 threads use native `Thread/get`, and send uses `EmailSubmission`.
-The session `apiUrl` host is never trusted: scheme and host always
-come from `WORKMAIL_JMAP_URL`, only the path is server-advertised.
+The session `apiUrl` and `uploadUrl` hosts are never trusted: scheme and host
+always come from `WORKMAIL_JMAP_URL`, only the path is server-advertised.
+Outgoing attachments are uploaded as blobs to `uploadUrl` and referenced from
+`Email/set`.
 
 ## IMAP lifecycle
 
@@ -55,7 +57,7 @@ Message summaries (`mail_search`, `mail_recent`, `mail_get`, `mail_get_thread`) 
 
 ## MIME handling
 
-`go-message` performs MIME/transfer/charset decoding. Text and HTML are returned separately and bounded. Attachment payloads are not returned by `mail_get`; only metadata is. `mail_get_attachment` returns a single attachment as base64 and rejects attachments beyond the configured maximum.
+`go-message` performs MIME/transfer/charset decoding. Text and HTML are returned separately and bounded. Attachment payloads are not returned by `mail_get`; only metadata is. `mail_get_attachment` returns a single attachment as base64 and rejects attachments beyond the configured maximum. Outgoing IMAP messages place base64 attachment parts under a `multipart/mixed` wrapper around the text/HTML body.
 
 ## Thread reconstruction
 

@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"context"
+	"encoding/base64"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,12 +23,12 @@ type fakeWriter struct {
 
 func (f *fakeWriter) SendMessage(_ context.Context, req maildomain.SendRequest) (maildomain.SendReceipt, error) {
 	f.sent = append(f.sent, req)
-	return maildomain.SendReceipt{ToCount: len(req.To), Subject: req.Subject, MessageID: "<test@example.com>"}, nil
+	return maildomain.SendReceipt{ToCount: len(req.To), Attachments: len(req.Attachments), Subject: req.Subject, MessageID: "<test@example.com>"}, nil
 }
 
 func (f *fakeWriter) SaveDraft(_ context.Context, req maildomain.DraftRequest) (maildomain.DraftReceipt, error) {
 	f.drafts = append(f.drafts, req)
-	return maildomain.DraftReceipt{Folder: "Drafts", UID: 7, Subject: req.Subject, MessageID: "<draft@example.com>"}, nil
+	return maildomain.DraftReceipt{Folder: "Drafts", UID: 7, Attachments: len(req.Attachments), Subject: req.Subject, MessageID: "<draft@example.com>"}, nil
 }
 
 func (f *fakeWriter) MoveMessage(_ context.Context, req maildomain.MoveRequest) (maildomain.MoveResult, error) {
@@ -49,7 +51,7 @@ func testToolSet() (*toolSet, *fakeWriter) {
 	ts := &toolSet{
 		writer:  w,
 		pending: newPendingStore(time.Minute),
-		cfg:     config.Config{DefaultFolder: "INBOX", MaxRecipients: 50, MaxBodyBytes: 1 << 20},
+		cfg:     config.Config{DefaultFolder: "INBOX", MaxRecipients: 50, MaxBodyBytes: 1 << 20, MaxAttachmentBytes: 1 << 20},
 	}
 	return ts, w
 }
@@ -77,6 +79,58 @@ func TestSendRequestConfirmFlow(t *testing.T) {
 	}
 	if _, _, err := ts.confirm(ctx, req, confirmInput{PendingID: pending.PendingID}); err == nil {
 		t.Fatal("second confirm must fail (single-use)")
+	}
+}
+
+func TestSendRequestWithAttachment(t *testing.T) {
+	ts, w := testToolSet()
+	ctx := context.Background()
+	req := &mcpsdk.CallToolRequest{}
+	payload := base64.StdEncoding.EncodeToString([]byte("file bytes"))
+	_, pending, err := ts.sendRequest(ctx, req, composeInput{
+		To:       []string{"a@example.com"},
+		Subject:  "hi",
+		BodyText: "hello",
+		Attachments: []outgoingAttachmentInput{
+			{Filename: "note.txt", ContentType: "text/plain", DataBase64: payload},
+		},
+	})
+	if err != nil {
+		t.Fatalf("sendRequest failed: %v", err)
+	}
+
+	if strings.Contains(pending.Summary, "a.txt") || strings.Contains(pending.Summary, payload) || !strings.Contains(pending.Summary, "1 attachment") {
+		t.Fatalf("unexpected summary: %+v", pending)
+	}
+
+	if len(w.sent) != 0 {
+		t.Fatal("request step must not send")
+	}
+
+	_, out, err := ts.confirm(ctx, req, confirmInput{PendingID: pending.PendingID})
+	if err != nil {
+		t.Fatalf("confirm failed: %v", err)
+	}
+
+	if out.Send == nil || out.Send.Attachments != 1 || len(w.sent) != 1 {
+		t.Fatalf("confirm did not carry attachment: %+v", out)
+	}
+
+	if len(w.sent[0].Attachments) != 1 || string(w.sent[0].Attachments[0].Data) != "file bytes" {
+		t.Fatalf("unexpected frozen attachment: %+v", w.sent[0].Attachments)
+	}
+
+	// Invalid base64 is rejected before anything is frozen.
+	_, _, err = ts.sendRequest(ctx, req, composeInput{
+		To:       []string{"a@example.com"},
+		Subject:  "hi",
+		BodyText: "hello",
+		Attachments: []outgoingAttachmentInput{
+			{Filename: "note.txt", DataBase64: "not base64!"},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected invalid base64 rejection")
 	}
 }
 

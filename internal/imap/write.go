@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -37,7 +38,7 @@ func (b *Backend) SendMessage(ctx context.Context, req maildomain.SendRequest) (
 	if err := b.cfg.ValidateSMTP(); err != nil {
 		return maildomain.SendReceipt{}, err
 	}
-	if err := maildomain.ValidateSend(&req, b.cfg.MaxRecipients, b.cfg.MaxBodyBytes, maildomain.MaxSubjectRunes); err != nil {
+	if err := maildomain.ValidateSend(&req, b.cfg.MaxRecipients, b.cfg.MaxBodyBytes, b.cfg.MaxAttachmentBytes, maildomain.MaxSubjectRunes); err != nil {
 		return maildomain.SendReceipt{}, err
 	}
 	raw, msgID, err := buildSendBytes(b.cfg.SMTPFrom, req)
@@ -48,11 +49,12 @@ func (b *Backend) SendMessage(ctx context.Context, req maildomain.SendRequest) (
 		return maildomain.SendReceipt{}, err
 	}
 	return maildomain.SendReceipt{
-		ToCount:   len(req.To),
-		CcCount:   len(req.Cc),
-		BccCount:  len(req.Bcc),
-		Subject:   req.Subject,
-		MessageID: msgID,
+		ToCount:     len(req.To),
+		CcCount:     len(req.Cc),
+		BccCount:    len(req.Bcc),
+		Attachments: len(req.Attachments),
+		Subject:     req.Subject,
+		MessageID:   msgID,
 	}, nil
 }
 
@@ -61,7 +63,7 @@ func (b *Backend) SendMessage(ctx context.Context, req maildomain.SendRequest) (
 func (b *Backend) SaveDraft(ctx context.Context, req maildomain.DraftRequest) (maildomain.DraftReceipt, error) {
 	ctx, cancel := context.WithTimeout(ctx, b.cfg.OperationTimeout)
 	defer cancel()
-	if err := maildomain.ValidateDraft(&req, b.cfg.MaxRecipients, b.cfg.MaxBodyBytes, maildomain.MaxSubjectRunes); err != nil {
+	if err := maildomain.ValidateDraft(&req, b.cfg.MaxRecipients, b.cfg.MaxBodyBytes, b.cfg.MaxAttachmentBytes, maildomain.MaxSubjectRunes); err != nil {
 		return maildomain.DraftReceipt{}, err
 	}
 	raw, msgID, err := buildMessageBytes(b.cfg.SMTPFrom, req, keepBccHeader)
@@ -91,7 +93,7 @@ func (b *Backend) SaveDraft(ctx context.Context, req maildomain.DraftRequest) (m
 	if err != nil {
 		return maildomain.DraftReceipt{}, fmt.Errorf("append draft: %w", err)
 	}
-	return maildomain.DraftReceipt{Folder: folder, UID: uint32(data.UID), Subject: req.Subject, MessageID: msgID}, nil
+	return maildomain.DraftReceipt{Folder: folder, UID: uint32(data.UID), Attachments: len(req.Attachments), Subject: req.Subject, MessageID: msgID}, nil
 }
 
 // draftsFolder resolves the drafts mailbox: SPECIAL-USE \Drafts first, then a
@@ -359,20 +361,67 @@ func buildMessageBytes(from string, req maildomain.SendRequest, bcc bccHeader) (
 		sb.WriteString("References: " + strings.Join(req.References, " ") + "\r\n")
 	}
 	sb.WriteString("MIME-Version: 1.0\r\n")
+	body := renderBody(req)
+	if len(req.Attachments) == 0 {
+		sb.WriteString(body)
+		return []byte(sb.String()), msgID, nil
+	}
+
+	// Wrap the body and all attachments in multipart/mixed.
+	boundary := newBoundary()
+	sb.WriteString("Content-Type: multipart/mixed; boundary=" + boundary + "\r\n\r\n")
+	sb.WriteString("--" + boundary + "\r\n" + body + "\r\n")
+	for _, att := range req.Attachments {
+		sb.WriteString("--" + boundary + "\r\n")
+		writeAttachment(&sb, att)
+	}
+	sb.WriteString("--" + boundary + "--\r\n")
+	return []byte(sb.String()), msgID, nil
+}
+
+// renderBody returns the body MIME entity: headers, blank line, content.
+func renderBody(req maildomain.SendRequest) string {
 	hasText := strings.TrimSpace(req.BodyText) != ""
 	hasHTML := strings.TrimSpace(req.BodyHTML) != ""
 	if hasText && hasHTML {
 		boundary := newBoundary()
+		var sb strings.Builder
 		sb.WriteString("Content-Type: multipart/alternative; boundary=" + boundary + "\r\n\r\n")
 		sb.WriteString("--" + boundary + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + req.BodyText + "\r\n")
 		sb.WriteString("--" + boundary + "\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + req.BodyHTML + "\r\n")
 		sb.WriteString("--" + boundary + "--\r\n")
-	} else if hasHTML {
-		sb.WriteString("Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + req.BodyHTML + "\r\n")
-	} else {
-		sb.WriteString("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + req.BodyText + "\r\n")
+		return sb.String()
 	}
-	return []byte(sb.String()), msgID, nil
+
+	if hasHTML {
+		return "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + req.BodyHTML + "\r\n"
+	}
+
+	return "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + req.BodyText + "\r\n"
+}
+
+// writeAttachment renders one base64 MIME part; FormatMediaType handles
+// non-ASCII filenames safely.
+func writeAttachment(sb *strings.Builder, att maildomain.OutgoingAttachment) {
+	ct := maildomain.AttachmentMediaType(att.ContentType)
+	sb.WriteString("Content-Type: " + mime.FormatMediaType(ct, map[string]string{"name": att.Filename}) + "\r\n")
+	sb.WriteString("Content-Disposition: " + mime.FormatMediaType("attachment", map[string]string{"filename": att.Filename}) + "\r\n")
+	sb.WriteString("Content-Transfer-Encoding: base64\r\n\r\n")
+	writeBase64Lines(sb, att.Data)
+	sb.WriteString("\r\n")
+}
+
+// base64LineLen keeps encoded attachment lines within RFC 2045's 76 chars.
+const base64LineLen = 76
+
+func writeBase64Lines(sb *strings.Builder, data []byte) {
+	enc := base64.StdEncoding.EncodeToString(data)
+	for len(enc) > base64LineLen {
+		sb.WriteString(enc[:base64LineLen] + "\r\n")
+		enc = enc[base64LineLen:]
+	}
+
+	sb.WriteString(enc + "\r\n")
 }
 
 func newMessageID(domain string) string {

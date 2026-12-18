@@ -38,10 +38,11 @@ var submitUsing = []string{
 
 // Client is a minimal stdlib-only JMAP client using Basic auth.
 type Client struct {
-	cfg     config.Config
-	http    *http.Client
-	apiURL  string
-	account string
+	cfg       config.Config
+	http      *http.Client
+	apiURL    string
+	uploadURL string
+	account   string
 }
 
 // New creates a JMAP backend bound to the configured account.
@@ -71,6 +72,7 @@ func (c *Client) session(ctx context.Context) error {
 
 	var session struct {
 		APIURL          string            `json:"apiUrl"`
+		UploadURL       string            `json:"uploadUrl"`
 		PrimaryAccounts map[string]string `json:"primaryAccounts"`
 		Username        string            `json:"username"`
 	}
@@ -83,6 +85,7 @@ func (c *Client) session(ctx context.Context) error {
 	}
 
 	c.apiURL = rewriteAPIHost(strings.TrimSpace(c.cfg.JMAPURL), session.APIURL)
+	c.uploadURL = rewriteTemplateHost(strings.TrimSpace(c.cfg.JMAPURL), session.UploadURL)
 	account := strings.TrimSpace(c.cfg.JMAPAccount)
 	if account == "" {
 		account = session.PrimaryAccounts["urn:ietf:params:jmap:mail"]
@@ -115,10 +118,80 @@ func rewriteAPIHost(configured, advertised string) string {
 	return adv.String()
 }
 
+// rewriteTemplateHost keeps the configured scheme and host for an advertised
+// URL template, preserving its raw path and placeholders.
+func rewriteTemplateHost(configured, advertised string) string {
+	adv := strings.TrimSpace(advertised)
+	if adv == "" {
+		return ""
+	}
+
+	base, err := url.Parse(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(configured), "/"), "/jmap"))
+	if err != nil || base.Scheme == "" || base.Host == "" {
+		return adv
+	}
+
+	i := strings.Index(adv, "://")
+	if i < 0 {
+		return adv
+	}
+
+	rest := adv[i+3:]
+	slash := strings.Index(rest, "/")
+	if slash < 0 {
+		return adv
+	}
+
+	return base.Scheme + "://" + base.Host + rest[slash:]
+}
+
 // auth sets Basic credentials on a JMAP request.
 func (c *Client) auth(req *http.Request) {
 	creds := c.cfg.JMAPUsername + ":" + c.cfg.JMAPPassword
 	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(creds)))
+}
+
+// uploadBlob posts one attachment to the session uploadUrl per RFC 8620 §6.1.
+func (c *Client) uploadBlob(ctx context.Context, att maildomain.OutgoingAttachment) (string, error) {
+	if c.uploadURL == "" {
+		return "", fmt.Errorf("jmap session: missing uploadUrl for attachments")
+	}
+
+	target := strings.ReplaceAll(c.uploadURL, "{accountId}", url.PathEscape(c.account))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(att.Data))
+	if err != nil {
+		return "", fmt.Errorf("jmap upload request: %w", err)
+	}
+
+	req.Header.Set("Content-Type", maildomain.AttachmentMediaType(att.ContentType))
+	c.auth(req)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("jmap upload: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("jmap upload: status %d", resp.StatusCode)
+	}
+
+	var out struct {
+		BlobID string `json:"blobId"`
+		Size   int64  `json:"size"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+		return "", fmt.Errorf("jmap upload decode: %w", err)
+	}
+
+	if out.BlobID == "" {
+		return "", fmt.Errorf("jmap upload: missing blobId")
+	}
+
+	if out.Size != int64(len(att.Data)) {
+		return "", fmt.Errorf("jmap upload: size mismatch (sent %d, got %d)", len(att.Data), out.Size)
+	}
+
+	return out.BlobID, nil
 }
 
 // response is one JMAP method response: [name, payload, callID].

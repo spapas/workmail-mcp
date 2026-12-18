@@ -13,7 +13,7 @@ import (
 func (b *Backend) SendMessage(ctx context.Context, req maildomain.SendRequest) (maildomain.SendReceipt, error) {
 	ctx, cancel := context.WithTimeout(ctx, b.cfg.OperationTimeout)
 	defer cancel()
-	if err := maildomain.ValidateSend(&req, b.cfg.MaxRecipients, b.cfg.MaxBodyBytes, maildomain.MaxSubjectRunes); err != nil {
+	if err := maildomain.ValidateSend(&req, b.cfg.MaxRecipients, b.cfg.MaxBodyBytes, b.cfg.MaxAttachmentBytes, maildomain.MaxSubjectRunes); err != nil {
 		return maildomain.SendReceipt{}, err
 	}
 
@@ -37,7 +37,12 @@ func (b *Backend) SendMessage(ctx context.Context, req maildomain.SendRequest) (
 		return maildomain.SendReceipt{}, err
 	}
 
-	create := draftEmail(req, sender, drafts.ID)
+	attachments, err := b.uploadAttachments(ctx, c, req.Attachments)
+	if err != nil {
+		return maildomain.SendReceipt{}, err
+	}
+
+	create := draftEmail(req, sender, drafts.ID, attachments)
 
 	var created struct {
 		Created map[string]struct {
@@ -86,11 +91,12 @@ func (b *Backend) SendMessage(ctx context.Context, req maildomain.SendRequest) (
 
 	msgID := b.createdMessageID(ctx, c, draft.ID)
 	return maildomain.SendReceipt{
-		ToCount:   len(req.To),
-		CcCount:   len(req.Cc),
-		BccCount:  len(req.Bcc),
-		Subject:   req.Subject,
-		MessageID: msgID,
+		ToCount:     len(req.To),
+		CcCount:     len(req.Cc),
+		BccCount:    len(req.Bcc),
+		Attachments: len(req.Attachments),
+		Subject:     req.Subject,
+		MessageID:   msgID,
 	}, nil
 }
 
@@ -99,7 +105,7 @@ func (b *Backend) SendMessage(ctx context.Context, req maildomain.SendRequest) (
 func (b *Backend) SaveDraft(ctx context.Context, req maildomain.DraftRequest) (maildomain.DraftReceipt, error) {
 	ctx, cancel := context.WithTimeout(ctx, b.cfg.OperationTimeout)
 	defer cancel()
-	if err := maildomain.ValidateDraft(&req, b.cfg.MaxRecipients, b.cfg.MaxBodyBytes, maildomain.MaxSubjectRunes); err != nil {
+	if err := maildomain.ValidateDraft(&req, b.cfg.MaxRecipients, b.cfg.MaxBodyBytes, b.cfg.MaxAttachmentBytes, maildomain.MaxSubjectRunes); err != nil {
 		return maildomain.DraftReceipt{}, err
 	}
 
@@ -118,7 +124,12 @@ func (b *Backend) SaveDraft(ctx context.Context, req maildomain.DraftRequest) (m
 		return maildomain.DraftReceipt{}, err
 	}
 
-	create := draftEmail(req, sender, drafts.ID)
+	attachments, err := b.uploadAttachments(ctx, c, req.Attachments)
+	if err != nil {
+		return maildomain.DraftReceipt{}, err
+	}
+
+	create := draftEmail(req, sender, drafts.ID, attachments)
 	create["keywords"] = map[string]bool{"$draft": true}
 
 	var created struct {
@@ -138,16 +149,43 @@ func (b *Backend) SaveDraft(ctx context.Context, req maildomain.DraftRequest) (m
 	}
 
 	return maildomain.DraftReceipt{
-		Folder:    drafts.Name,
-		ID:        stored.ID,
-		Subject:   req.Subject,
-		MessageID: b.createdMessageID(ctx, c, stored.ID),
+		Folder:      drafts.Name,
+		ID:          stored.ID,
+		Attachments: len(req.Attachments),
+		Subject:     req.Subject,
+		MessageID:   b.createdMessageID(ctx, c, stored.ID),
 	}, nil
+}
+
+// uploadedAttachment is one server-side blob ready to reference in Email/set.
+type uploadedAttachment struct {
+	blobID      string
+	contentType string
+	name        string
+}
+
+// uploadAttachments uploads each attachment and returns its blob reference.
+func (b *Backend) uploadAttachments(ctx context.Context, c *Client, list []maildomain.OutgoingAttachment) ([]uploadedAttachment, error) {
+	out := make([]uploadedAttachment, 0, len(list))
+	for _, att := range list {
+		blobID, err := c.uploadBlob(ctx, att)
+		if err != nil {
+			return nil, fmt.Errorf("upload attachment %q: %w", att.Filename, err)
+		}
+
+		out = append(out, uploadedAttachment{
+			blobID:      blobID,
+			contentType: maildomain.AttachmentMediaType(att.ContentType),
+			name:        att.Filename,
+		})
+	}
+
+	return out, nil
 }
 
 // draftEmail maps a composed message to a JMAP Email/set create payload bound
 // to one mailbox.
-func draftEmail(req maildomain.SendRequest, sender, mailboxID string) map[string]any {
+func draftEmail(req maildomain.SendRequest, sender, mailboxID string, attachments []uploadedAttachment) map[string]any {
 	create := map[string]any{
 		"mailboxIds": map[string]bool{mailboxID: true},
 		"from":       []any{map[string]string{"email": sender}},
@@ -186,6 +224,20 @@ func draftEmail(req maildomain.SendRequest, sender, mailboxID string) map[string
 
 	if len(req.References) > 0 {
 		create["header:References"] = strings.Join(req.References, " ")
+	}
+
+	if len(attachments) > 0 {
+		parts := make([]any, 0, len(attachments))
+		for _, att := range attachments {
+			parts = append(parts, map[string]string{
+				"blobId":      att.blobID,
+				"type":        att.contentType,
+				"name":        att.name,
+				"disposition": "attachment",
+			})
+		}
+
+		create["attachments"] = parts
 	}
 
 	return create

@@ -2,9 +2,9 @@
 """Deterministic JMAP fixture for end-to-end MCP tests.
 
 Implements only the RFC 8620/8621 methods used by workmail-mcp:
-session discovery, Mailbox/get, Email/query, Email/get, Thread/get,
-Blob/get, Identity/get, Email/set, and EmailSubmission/set. State is
-in memory and reset on every run.
+session discovery, Blob upload, Mailbox/get, Email/query, Email/get,
+Thread/get, Blob/get, Identity/get, Email/set, and EmailSubmission/set.
+State is in memory and reset on every run.
 """
 
 from __future__ import annotations
@@ -50,9 +50,16 @@ class Store:
             SENT: {"id": SENT, "name": "Sent", "role": "sent"},
         }
         self.blobs = {"b1": b"hello from jmap fixture\n"}
+        self.blob_counter = 1
         self.emails = {}
         self.counter = 0
         self._seed()
+
+    def add_blob(self, data: bytes) -> str:
+        self.blob_counter += 1
+        blob_id = f"b-upload-{self.blob_counter}"
+        self.blobs[blob_id] = data
+        return blob_id
 
     def _next_id(self, prefix: str) -> str:
         self.counter += 1
@@ -191,6 +198,19 @@ class Store:
 
     def email_create(self, fields: dict[str, Any]) -> dict[str, Any]:
         body_values = fields.get("bodyValues") or {}
+        attachments = []
+        for att in fields.get("attachments") or []:
+            blob_id = att.get("blobId", "")
+            blob = self.blobs.get(blob_id, b"")
+            attachments.append(
+                {
+                    "blobId": blob_id,
+                    "type": att.get("type") or "application/octet-stream",
+                    "name": att.get("name") or "",
+                    "disposition": att.get("disposition") or "attachment",
+                    "size": len(blob),
+                }
+            )
         email = self._add(
             mailboxIds={key: True for key, on in (fields.get("mailboxIds") or {}).items() if on},
             to=fields.get("to") or [],
@@ -201,6 +221,7 @@ class Store:
             textBody=fields.get("textBody") or [],
             htmlBody=fields.get("htmlBody") or [],
             bodyValues=body_values,
+            attachments=attachments,
             **{"from": fields.get("from") or []},
         )
         for header in ("header:in-reply-to", "header:references"):
@@ -272,12 +293,31 @@ class JMAPHandler(BaseHTTPRequestHandler):
                 "primaryAccounts": {CAP_MAIL: ACCOUNT},
                 "username": USERNAME,
                 "apiUrl": f"http://{host}/jmap/",
+                "uploadUrl": f"http://{host}/upload/{{accountId}}",
+            },
+        )
+
+    def _upload(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        data = self.rfile.read(length)
+        blob_id = self.store.add_blob(data)
+        self._send(
+            200,
+            {
+                "accountId": ACCOUNT,
+                "blobId": blob_id,
+                "type": self.headers.get("Content-Type", "application/octet-stream"),
+                "size": len(data),
             },
         )
 
     def do_POST(self) -> None:
         if not self._authorized():
             self._send(401, {"error": "unauthorized"})
+            return
+
+        if urlparse(self.path).path.startswith("/upload/"):
+            self._upload()
             return
 
         length = int(self.headers.get("Content-Length", "0"))

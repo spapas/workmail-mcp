@@ -15,16 +15,25 @@ import (
 // payload; nothing is executed until mail_confirm is called with the
 // returned pending ID.
 
+// outgoingAttachmentInput is one file attached to a send or draft request.
+// Content travels as standard base64 and is decoded before validation.
+type outgoingAttachmentInput struct {
+	Filename    string `json:"filename" jsonschema:"attachment file name"`
+	ContentType string `json:"content_type,omitempty" jsonschema:"MIME type; defaults to application/octet-stream"`
+	DataBase64  string `json:"data_base64" jsonschema:"attachment bytes as standard base64"`
+}
+
 // composeInput is shared by send and save-draft: both stage the same fields.
 type composeInput struct {
-	To         []string `json:"to,omitempty" jsonschema:"recipient email addresses"`
-	Cc         []string `json:"cc,omitempty" jsonschema:"cc recipient email addresses"`
-	Bcc        []string `json:"bcc,omitempty" jsonschema:"bcc recipient email addresses"`
-	Subject    string   `json:"subject,omitempty" jsonschema:"email subject"`
-	BodyText   string   `json:"body_text,omitempty" jsonschema:"plain-text body"`
-	BodyHTML   string   `json:"body_html,omitempty" jsonschema:"HTML body"`
-	InReplyTo  string   `json:"in_reply_to,omitempty" jsonschema:"In-Reply-To message ID"`
-	References []string `json:"references,omitempty" jsonschema:"References message IDs"`
+	To          []string                  `json:"to,omitempty" jsonschema:"recipient email addresses"`
+	Cc          []string                  `json:"cc,omitempty" jsonschema:"cc recipient email addresses"`
+	Bcc         []string                  `json:"bcc,omitempty" jsonschema:"bcc recipient email addresses"`
+	Subject     string                    `json:"subject,omitempty" jsonschema:"email subject"`
+	BodyText    string                    `json:"body_text,omitempty" jsonschema:"plain-text body"`
+	BodyHTML    string                    `json:"body_html,omitempty" jsonschema:"HTML body"`
+	InReplyTo   string                    `json:"in_reply_to,omitempty" jsonschema:"In-Reply-To message ID"`
+	References  []string                  `json:"references,omitempty" jsonschema:"References message IDs"`
+	Attachments []outgoingAttachmentInput `json:"attachments,omitempty" jsonschema:"file attachments; each data_base64 is decoded and bounded"`
 }
 
 type moveRequestInput struct {
@@ -74,17 +83,17 @@ type confirmOutput struct {
 
 func (t toolSet) sendRequest(_ context.Context, _ *mcpsdk.CallToolRequest, in composeInput) (*mcpsdk.CallToolResult, pendingOutput, error) {
 	start := time.Now()
-	req := maildomain.SendRequest{
-		To: in.To, Cc: in.Cc, Bcc: in.Bcc,
-		Subject: in.Subject, BodyText: in.BodyText, BodyHTML: in.BodyHTML,
-		InReplyTo: in.InReplyTo, References: in.References,
+	req, err := buildCompose(in, t.cfg.MaxAttachmentBytes)
+	if err != nil {
+		t.audit("mail_send_request", start, err)
+		return nil, pendingOutput{}, err
 	}
-	if err := maildomain.ValidateSend(&req, t.cfg.MaxRecipients, t.cfg.MaxBodyBytes, maildomain.MaxSubjectRunes); err != nil {
+	if err := maildomain.ValidateSend(&req, t.cfg.MaxRecipients, t.cfg.MaxBodyBytes, t.cfg.MaxAttachmentBytes, maildomain.MaxSubjectRunes); err != nil {
 		t.audit("mail_send_request", start, err)
 		return nil, pendingOutput{}, err
 	}
 	total := len(req.To) + len(req.Cc) + len(req.Bcc)
-	summary := fmt.Sprintf("send to %d recipient(s), subject %q", total, truncateRunes(req.Subject, 120))
+	summary := fmt.Sprintf("send to %d recipient(s), %d attachment(s), subject %q", total, len(req.Attachments), truncateRunes(req.Subject, 120))
 	id, expiresAt, err := t.pending.create(pendingPayload{Kind: maildomain.PendingKindSend, Summary: summary, Send: &req})
 	if err != nil {
 		t.audit("mail_send_request", start, err)
@@ -96,17 +105,17 @@ func (t toolSet) sendRequest(_ context.Context, _ *mcpsdk.CallToolRequest, in co
 
 func (t toolSet) saveDraftRequest(_ context.Context, _ *mcpsdk.CallToolRequest, in composeInput) (*mcpsdk.CallToolResult, pendingOutput, error) {
 	start := time.Now()
-	req := maildomain.DraftRequest{
-		To: in.To, Cc: in.Cc, Bcc: in.Bcc,
-		Subject: in.Subject, BodyText: in.BodyText, BodyHTML: in.BodyHTML,
-		InReplyTo: in.InReplyTo, References: in.References,
+	req, err := buildCompose(in, t.cfg.MaxAttachmentBytes)
+	if err != nil {
+		t.audit("mail_save_draft_request", start, err)
+		return nil, pendingOutput{}, err
 	}
-	if err := maildomain.ValidateDraft(&req, t.cfg.MaxRecipients, t.cfg.MaxBodyBytes, maildomain.MaxSubjectRunes); err != nil {
+	if err := maildomain.ValidateDraft(&req, t.cfg.MaxRecipients, t.cfg.MaxBodyBytes, t.cfg.MaxAttachmentBytes, maildomain.MaxSubjectRunes); err != nil {
 		t.audit("mail_save_draft_request", start, err)
 		return nil, pendingOutput{}, err
 	}
 	total := len(req.To) + len(req.Cc) + len(req.Bcc)
-	summary := fmt.Sprintf("save draft for %d recipient(s), subject %q", total, truncateRunes(req.Subject, 120))
+	summary := fmt.Sprintf("save draft for %d recipient(s), %d attachment(s), subject %q", total, len(req.Attachments), truncateRunes(req.Subject, 120))
 	id, expiresAt, err := t.pending.create(pendingPayload{Kind: maildomain.PendingKindSaveDraft, Summary: summary, Draft: &req})
 	if err != nil {
 		t.audit("mail_save_draft_request", start, err)
@@ -266,6 +275,52 @@ func (t toolSet) confirm(ctx context.Context, _ *mcpsdk.CallToolRequest, in conf
 		t.audit("mail_confirm", start, err)
 		return nil, confirmOutput{}, err
 	}
+}
+
+// buildCompose converts MCP input into a domain request, decoding attachments.
+func buildCompose(in composeInput, maxAttachmentBytes int64) (maildomain.SendRequest, error) {
+	attachments, err := decodeAttachments(in.Attachments, maxAttachmentBytes)
+	if err != nil {
+		return maildomain.SendRequest{}, err
+	}
+
+	return maildomain.SendRequest{
+		To: in.To, Cc: in.Cc, Bcc: in.Bcc,
+		Subject: in.Subject, BodyText: in.BodyText, BodyHTML: in.BodyHTML,
+		InReplyTo: in.InReplyTo, References: in.References,
+		Attachments: attachments,
+	}, nil
+}
+
+// decodeAttachments decodes each base64 payload, capping count and total size
+// before the frozen request is created.
+func decodeAttachments(list []outgoingAttachmentInput, maxBytes int64) ([]maildomain.OutgoingAttachment, error) {
+	if len(list) > maildomain.MaxAttachments {
+		return nil, fmt.Errorf("attachment count exceeds limit %d", maildomain.MaxAttachments)
+	}
+
+	var total int64
+	out := make([]maildomain.OutgoingAttachment, 0, len(list))
+	for _, in := range list {
+		data, err := maildomain.DecodeAttachment(in.DataBase64, maxBytes)
+		if err != nil {
+			return nil, fmt.Errorf("attachment %q: %w", in.Filename, err)
+		}
+
+		total += int64(len(data))
+		if total > maxBytes {
+			return nil, fmt.Errorf("attachments exceed combined limit %d", maxBytes)
+		}
+
+		ct := strings.TrimSpace(in.ContentType)
+		if ct == "" {
+			ct = maildomain.DefaultAttachmentType
+		}
+
+		out = append(out, maildomain.OutgoingAttachment{Filename: in.Filename, ContentType: ct, Data: data})
+	}
+
+	return out, nil
 }
 
 func truncateRunes(s string, n int) string {

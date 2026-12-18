@@ -21,15 +21,15 @@ Rules:
 - Confirm executes **exactly the frozen payload**: clients cannot change
   recipients, folders, message ids, or flags at confirm time.
 - Unknown, reused, or expired IDs fail; the client must re-request.
-- Bodies are never echoed in request summaries or logs.
+- Bodies and their attachment contents are never echoed in request summaries or logs.
 - BCC recipients travel in the submission envelope only, never in message headers.
 
 ## Tools
 
 | Tool | Effect |
 | --- | --- |
-| `mail_send_request` | Stage an email send (To/Cc/Bcc, subject, text/HTML body) |
-| `mail_save_draft_request` | Stage storing a composed message in the Drafts folder; recipients and body are optional |
+| `mail_send_request` | Stage an email send (To/Cc/Bcc, subject, text/HTML body, optional base64 attachments) |
+| `mail_save_draft_request` | Stage storing a composed message in the Drafts folder; recipients and body are optional, attachments optional |
 | `mail_move_request` | Stage moving one message to an existing folder |
 | `mail_delete_request` | Stage permanent delete of one message |
 | `mail_set_flags_request` | Stage flag update; allowlist: `\Seen`, `\Flagged`, `\Answered`, `\Draft` (`\Deleted` rejected — use the delete flow) |
@@ -49,7 +49,8 @@ IMAP backend:
   `Drafts`. The Bcc header is stored so the draft round-trips to a mail client.
 - Send uses SMTP with verified TLS: implicit TLS on port 465, otherwise
   mandatory STARTTLS. TLS 1.2+, hostname verification, no bypass, except
-  loopback test delivery without AUTH (GreenMail).
+  loopback test delivery without AUTH (GreenMail). Attachments are rendered as
+  base64 `multipart/mixed` parts under the text/HTML body.
 - SMTP identity defaults to the IMAP identity (`WORKMAIL_SMTP_HOST` defaults
   to `WORKMAIL_IMAP_HOST`, credentials and From default likewise) so a typical
   Zimbra setup needs no extra config; explicit `WORKMAIL_SMTP_*` overrides win.
@@ -62,6 +63,9 @@ JMAP backend (`WORKMAIL_BACKEND=jmap`):
   `EmailSubmission` (the envelope carries Bcc), then files the draft in Sent.
 - Save draft creates an `Email/set` entry in the drafts mailbox with the
   `$draft` keyword and never submits it.
+- Attachments are uploaded to the session `uploadUrl` (RFC 8620 §6.1) as
+  blobs before `Email/set`; the advertised `uploadUrl` host is never trusted,
+  scheme and host come from `WORKMAIL_JMAP_URL`.
 - `WORKMAIL_SMTP_*` is unused.
 
 ## Limits
@@ -70,6 +74,11 @@ JMAP backend (`WORKMAIL_BACKEND=jmap`):
 - Bodies: bounded by `WORKMAIL_MAX_BODY_BYTES`; subject capped at 998 chars,
   control characters rejected (header-injection safe).
 - Drafts: recipients optional, but subject or body required; same bounds as send.
+- Attachments: up to 10 files; each file and their combined decoded size are
+  bounded by `WORKMAIL_MAX_ATTACHMENT_BYTES`. Filenames must be 1–255 bytes
+  without control characters or path separators; `content_type` defaults to
+  `application/octet-stream` and cannot be `multipart/*`. `data_base64` is
+  decoded with the size bound checked before the payload is frozen.
 - Flags: allowlisted, Add/Remove conflicts rejected.
 - Folders/destination: trimmed, max 1024 chars, control characters rejected.
 - Every operation runs under `WORKMAIL_OPERATION_TIMEOUT`.
@@ -77,4 +86,4 @@ JMAP backend (`WORKMAIL_BACKEND=jmap`):
 ## Audit
 
 Request and confirm steps log operation name, duration, and status only — no
-recipients, subjects, bodies, folders, passwords, or tokens.
+recipients, subjects, bodies, attachment contents, folders, passwords, or tokens.

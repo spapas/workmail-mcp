@@ -37,6 +37,46 @@ func TestBuildSendBytesHeaders(t *testing.T) {
 	}
 }
 
+func TestBuildSendBytesWithAttachment(t *testing.T) {
+	req := maildomain.SendRequest{
+		To:       []string{"to@example.com"},
+		Subject:  "with attachment",
+		BodyText: "body marker",
+		BodyHTML: "<p>html marker</p>",
+		Attachments: []maildomain.OutgoingAttachment{
+			{Filename: "note.txt", ContentType: "text/plain", Data: []byte("attachment marker\n")},
+			{Filename: "raw.bin", Data: []byte{0x00, 0x01, 0x02}},
+		},
+	}
+	raw, _, err := buildSendBytes("me@example.com", req)
+	if err != nil {
+		t.Fatalf("buildSendBytes failed: %v", err)
+	}
+
+	parsed, err := maildomain.ParseRaw(raw, 1<<20, 1<<20)
+	if err != nil {
+		t.Fatalf("parse generated message failed: %v", err)
+	}
+
+	if !strings.Contains(parsed.Text, "body marker") || !strings.Contains(parsed.HTML, "html marker") {
+		t.Fatalf("body missing from multipart/mixed: text=%q html=%q", parsed.Text, parsed.HTML)
+	}
+
+	if len(parsed.Attachments) != 2 {
+		t.Fatalf("expected 2 attachments, got %d", len(parsed.Attachments))
+	}
+
+	first := parsed.Attachments[0]
+	if first.Meta.Filename != "note.txt" || first.Meta.ContentType != "text/plain" || string(first.Data) != "attachment marker\n" {
+		t.Fatalf("unexpected first attachment: %+v data=%q", first.Meta, first.Data)
+	}
+
+	second := parsed.Attachments[1]
+	if second.Meta.Filename != "raw.bin" || second.Meta.ContentType != maildomain.DefaultAttachmentType || string(second.Data) != string([]byte{0x00, 0x01, 0x02}) {
+		t.Fatalf("unexpected second attachment: %+v data=%v", second.Meta, second.Data)
+	}
+}
+
 func TestBuildSendBytesRequiresBody(t *testing.T) {
 	// buildSendBytes itself renders whatever it is given; emptiness is
 	// rejected one layer up by ValidateSend.

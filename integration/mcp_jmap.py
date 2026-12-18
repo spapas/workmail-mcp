@@ -18,8 +18,12 @@ from mcp_write import expect_error, raw_call
 SEND_SUBJECT = "Integration JMAP send"
 SEND_TEXT = "jmap send text marker"
 SEND_HTML = "<p>jmap send html marker</p>"
+SEND_ATTACHMENT_NAME = "jmap-note.txt"
+SEND_ATTACHMENT_BYTES = b"jmap attachment marker\n"
 DRAFT_SUBJECT = "Integration JMAP draft"
 DRAFT_TEXT = "jmap draft body marker"
+DRAFT_ATTACHMENT_NAME = "jmap-draft.txt"
+DRAFT_ATTACHMENT_BYTES = b"jmap draft attachment marker\n"
 
 
 def search(client: MCPClient, folder: str, subject: str) -> list[dict]:
@@ -113,6 +117,19 @@ def check_guardrails(client: MCPClient) -> None:
         "send without recipients",
     )
     expect_error(
+        raw_call(
+            client,
+            "mail_send_request",
+            {
+                "to": [USERNAME],
+                "subject": "bad attachment",
+                "body_text": "x",
+                "attachments": [{"filename": "bad.txt", "data_base64": "not base64!"}],
+            },
+        ),
+        "send with bad attachment base64",
+    )
+    expect_error(
         raw_call(client, "mail_save_draft_request", {}),
         "draft without subject or body",
     )
@@ -172,13 +189,22 @@ def check_writes(client: MCPClient) -> None:
             "subject": SEND_SUBJECT,
             "body_text": SEND_TEXT,
             "body_html": SEND_HTML,
+            "attachments": [
+                {
+                    "filename": SEND_ATTACHMENT_NAME,
+                    "content_type": "text/plain",
+                    "data_base64": base64.b64encode(SEND_ATTACHMENT_BYTES).decode(),
+                }
+            ],
         },
     )
     assert pending["kind"] == "send", pending
     assert SEND_TEXT not in str(pending), pending
+    assert SEND_ATTACHMENT_NAME not in str(pending), pending
     confirmed = client.call_tool("mail_confirm", {"pending_id": pending["pending_id"]})
     sent = confirmed.get("send") or {}
     assert sent.get("to_count") == 1 and sent.get("message_id"), confirmed
+    assert sent.get("attachments") == 1, confirmed
     expect_error(
         raw_call(client, "mail_confirm", {"pending_id": pending["pending_id"]}),
         "reused send confirmation",
@@ -190,6 +216,12 @@ def check_writes(client: MCPClient) -> None:
     ]
     assert SEND_TEXT in message.get("body_text", ""), message
     assert SEND_HTML in message.get("body_html", ""), message
+    assert [a.get("filename") for a in message.get("attachments") or []] == [SEND_ATTACHMENT_NAME], message
+    attachment = client.call_tool(
+        "mail_get_attachment",
+        {"folder": "INBOX", "id": delivered["id"], "attachment_index": 0},
+    )["attachment"]
+    assert base64.b64decode(attachment["data_base64"]) == SEND_ATTACHMENT_BYTES, attachment
 
     pending = client.call_tool(
         "mail_save_draft_request",
@@ -197,13 +229,22 @@ def check_writes(client: MCPClient) -> None:
             "to": [USERNAME],
             "subject": DRAFT_SUBJECT,
             "body_text": DRAFT_TEXT,
+            "attachments": [
+                {
+                    "filename": DRAFT_ATTACHMENT_NAME,
+                    "content_type": "text/plain",
+                    "data_base64": base64.b64encode(DRAFT_ATTACHMENT_BYTES).decode(),
+                }
+            ],
         },
     )
     assert pending["kind"] == "save_draft", pending
     assert DRAFT_TEXT not in str(pending), pending
+    assert DRAFT_ATTACHMENT_NAME not in str(pending), pending
     confirmed = client.call_tool("mail_confirm", {"pending_id": pending["pending_id"]})
     draft = confirmed.get("draft") or {}
     assert draft.get("folder") == "Drafts" and draft.get("id"), confirmed
+    assert draft.get("attachments") == 1, confirmed
     expect_error(
         raw_call(client, "mail_confirm", {"pending_id": pending["pending_id"]}),
         "reused draft confirmation",
@@ -215,6 +256,12 @@ def check_writes(client: MCPClient) -> None:
         "message"
     ]
     assert DRAFT_TEXT in fetched_draft.get("body_text", ""), fetched_draft
+    assert [a.get("filename") for a in fetched_draft.get("attachments") or []] == [DRAFT_ATTACHMENT_NAME], fetched_draft
+    draft_attachment = client.call_tool(
+        "mail_get_attachment",
+        {"folder": "Drafts", "id": stored["id"], "attachment_index": 0},
+    )["attachment"]
+    assert base64.b64decode(draft_attachment["data_base64"]) == DRAFT_ATTACHMENT_BYTES, draft_attachment
 
 
 def main() -> int:

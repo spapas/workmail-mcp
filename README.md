@@ -35,8 +35,8 @@ See [SECURITY.md](SECURITY.md) for the threat model.
 | `mail_get` | One bounded message body plus attachment metadata (including flags) |
 | `mail_get_attachment` | One bounded attachment as base64 |
 | `mail_get_thread` | Bounded thread reconstruction using mail identifiers (including flags) |
-| `mail_send_request` | Stage an email send (frozen; needs `mail_confirm`) |
-| `mail_save_draft_request` | Stage saving a composed message in the Drafts folder (frozen; needs `mail_confirm`) |
+| `mail_send_request` | Stage an email send, with optional base64 attachments (frozen; needs `mail_confirm`) |
+| `mail_save_draft_request` | Stage saving a composed message in the Drafts folder, with optional base64 attachments (frozen; needs `mail_confirm`) |
 | `mail_move_request` | Stage moving one message to an existing folder (frozen; needs `mail_confirm`) |
 | `mail_delete_request` | Stage permanent delete of one message (frozen; needs `mail_confirm`) |
 | `mail_set_flags_request` | Stage a flag update, allowlisted flags only (frozen; needs `mail_confirm`) |
@@ -136,6 +136,8 @@ WORKMAIL_OPERATION_TIMEOUT=30s
 ```
 
 `*_FILE` values point to a local text file containing only the secret. If both the direct value and its `_FILE` variant are set, startup fails rather than choosing one silently.
+
+`WORKMAIL_MAX_ATTACHMENT_BYTES` bounds each read attachment. Outgoing attachments (`attachments` array of `mail_send_request` / `mail_save_draft_request`, each `{filename, content_type, data_base64}`) are limited to 10 files, with each file and their combined decoded size bounded by the same setting.
 
 ### Windows CMD example
 
