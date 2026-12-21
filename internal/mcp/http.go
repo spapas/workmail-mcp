@@ -21,7 +21,7 @@ func RunHTTP(ctx context.Context, server *mcpsdk.Server, cfg config.Config, logg
 	}
 	mcpHandler := mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return server }, &mcpsdk.StreamableHTTPOptions{Stateless: true})
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", auth.Bearer(cfg.APIToken, mcpHandler))
+	mux.Handle("/mcp", auth.Bearer(cfg.APIToken, limitBody(mcpHandler, maxRequestBody(cfg))))
 
 	httpServer := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -54,4 +54,18 @@ func RunHTTP(ctx context.Context, server *mcpsdk.Server, cfg config.Config, logg
 		}
 		return fmt.Errorf("HTTP server: %w", err)
 	}
+}
+
+// maxRequestBody leaves room for base64 inflation (4/3), JSON framing, and
+// message bodies on top of the attachment limit.
+func maxRequestBody(cfg config.Config) int64 {
+	return 2*cfg.MaxAttachmentBytes + (1 << 20)
+}
+
+// limitBody caps the HTTP request body so oversized requests fail during decode.
+func limitBody(next http.Handler, maxBytes int64) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+		next.ServeHTTP(w, r)
+	})
 }

@@ -24,17 +24,27 @@ type pendingPayload struct {
 	Flags   *maildomain.FlagsRequest
 }
 
+const (
+	maxPendingEntries       = 32
+	maxPendingBytes   int64 = 128 << 20
+)
+
 type pendingEntry struct {
 	payload   pendingPayload
 	expiresAt time.Time
+	size      int64
 }
 
 // pendingStore holds unconfirmed write operations. Entries are single-use and
 // expire after a bounded TTL; expired or unknown IDs must be re-requested.
+// Count and total payload bytes are capped so staged attachments cannot grow
+// memory without limit.
 type pendingStore struct {
-	mu    sync.Mutex
-	items map[string]pendingEntry
-	ttl   time.Duration
+	mu         sync.Mutex
+	items      map[string]pendingEntry
+	ttl        time.Duration
+	maxBytes   int64
+	totalBytes int64
 }
 
 // newPendingStore creates a store with the given TTL (5 minutes when non-positive).
@@ -42,7 +52,7 @@ func newPendingStore(ttl time.Duration) *pendingStore {
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
 	}
-	return &pendingStore{items: map[string]pendingEntry{}, ttl: ttl}
+	return &pendingStore{items: map[string]pendingEntry{}, ttl: ttl, maxBytes: maxPendingBytes}
 }
 
 // create freezes a validated payload and returns its single-use ID and expiry.
@@ -59,10 +69,37 @@ func (s *pendingStore) create(payload pendingPayload) (id string, expiresAt time
 	for k, e := range s.items {
 		if !e.expiresAt.After(now) {
 			delete(s.items, k)
+			s.totalBytes -= e.size
 		}
 	}
-	s.items[id] = pendingEntry{payload: payload, expiresAt: expiresAt}
+	if len(s.items) >= maxPendingEntries {
+		return "", time.Time{}, errors.New("too many pending operations; confirm or wait for expiry")
+	}
+	size := payloadSize(payload)
+	if s.totalBytes+size > s.maxBytes {
+		return "", time.Time{}, errors.New("pending operations exceed size limit; confirm or wait for expiry")
+	}
+	s.items[id] = pendingEntry{payload: payload, expiresAt: expiresAt, size: size}
+	s.totalBytes += size
 	return id, expiresAt, nil
+}
+
+// payloadSize estimates memory held by staged bodies and attachment bytes.
+func payloadSize(p pendingPayload) int64 {
+	var req *maildomain.SendRequest
+	switch {
+	case p.Send != nil:
+		req = p.Send
+	case p.Draft != nil:
+		req = p.Draft
+	default:
+		return 0
+	}
+	size := int64(len(req.BodyText) + len(req.BodyHTML))
+	for _, att := range req.Attachments {
+		size += int64(len(att.Data))
+	}
+	return size
 }
 
 // claim returns and deletes the frozen payload for id. The second claim of the
@@ -79,6 +116,7 @@ func (s *pendingStore) claim(id string) (pendingPayload, error) {
 		return pendingPayload{}, errors.New("unknown or already used confirmation id; re-request the operation")
 	}
 	delete(s.items, id)
+	s.totalBytes -= entry.size
 	if !entry.expiresAt.After(time.Now()) {
 		return pendingPayload{}, errors.New("confirmation expired; re-request the operation")
 	}

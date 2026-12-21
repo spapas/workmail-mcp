@@ -18,6 +18,9 @@ Rules:
 
 - `pending_id` values are random 128-bit IDs (base64url), single-use, and
   expire after `WORKMAIL_CONFIRM_TTL` (default 5m, range 1m–30m).
+- The pending store is bounded to 32 operations and 128 MiB of staged bodies
+  and attachments; new requests fail until pending operations are confirmed or
+  expire.
 - Confirm executes **exactly the frozen payload**: clients cannot change
   recipients, folders, message ids, or flags at confirm time.
 - Unknown, reused, or expired IDs fail; the client must re-request.

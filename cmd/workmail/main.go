@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/spapas/workmail-mcp/internal/config"
 	imapbackend "github.com/spapas/workmail-mcp/internal/imap"
@@ -68,7 +69,7 @@ func run() error {
 		backend = imapbackend.New(cfg)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	switch command {

@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- MCP tools publish annotations: read tools are read-only and idempotent,
+  `*_request` tools are non-destructive, and `mail_confirm` is destructive.
+- Pending confirmation store is bounded to 32 operations and 128 MiB; HTTP
+  MCP request bodies are capped at twice `WORKMAIL_MAX_ATTACHMENT_BYTES` plus
+  1 MiB.
+- Config loading defers `*_FILE` secret errors to the backend that needs them,
+  so unused secret files cannot block startup.
+- CI runs `go test -race` and weekly `govulncheck`; integration tests use
+  GreenMail 2.1.18.
+- `SIGTERM` triggers graceful shutdown on Linux.
+
 ## [0.7.0] - 2026-12-18
 
 ### Added

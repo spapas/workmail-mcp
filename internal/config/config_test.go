@@ -37,11 +37,51 @@ func TestLoadSecretFile(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsAmbiguousSecret(t *testing.T) {
+func TestLoadRejectsAmbiguousSecretOnValidate(t *testing.T) {
+	t.Setenv("WORKMAIL_IMAP_HOST", "imap.example.test")
+	t.Setenv("WORKMAIL_IMAP_USERNAME", "user@example.test")
+	t.Setenv("WORKMAIL_IMAP_PASSWORD", "secret")
+	t.Setenv("WORKMAIL_HTTP_ADDR", "127.0.0.1:8787")
 	t.Setenv("WORKMAIL_API_TOKEN", "one")
 	t.Setenv("WORKMAIL_API_TOKEN_FILE", "two")
-	if _, err := Load(); err == nil {
-		t.Fatal("expected ambiguous secret error")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load should defer secret errors: %v", err)
+	}
+	if err := cfg.ValidateHTTP(); err == nil {
+		t.Fatal("expected ambiguous secret error from ValidateHTTP")
+	}
+}
+
+func TestLoadIgnoresUnusedSecretFileError(t *testing.T) {
+	t.Setenv("WORKMAIL_IMAP_HOST", "imap.example.test")
+	t.Setenv("WORKMAIL_IMAP_USERNAME", "user@example.test")
+	t.Setenv("WORKMAIL_IMAP_PASSWORD", "secret")
+	t.Setenv("WORKMAIL_SMTP_PASSWORD_FILE", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("WORKMAIL_JMAP_PASSWORD_FILE", filepath.Join(t.TempDir(), "missing"))
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load should defer secret errors: %v", err)
+	}
+	if err := cfg.ValidateIMAP(); err != nil {
+		t.Fatalf("unused secret files should not break IMAP validation: %v", err)
+	}
+	if err := cfg.ValidateSMTP(); err == nil {
+		t.Fatal("SMTP validation should report the missing secret file")
+	}
+}
+
+func TestLoadReportsUsedSecretFileError(t *testing.T) {
+	t.Setenv("WORKMAIL_IMAP_HOST", "imap.example.test")
+	t.Setenv("WORKMAIL_IMAP_USERNAME", "user@example.test")
+	t.Setenv("WORKMAIL_IMAP_PASSWORD", "")
+	t.Setenv("WORKMAIL_IMAP_PASSWORD_FILE", filepath.Join(t.TempDir(), "missing"))
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load should defer secret errors: %v", err)
+	}
+	if err := cfg.ValidateIMAP(); err == nil {
+		t.Fatal("IMAP validation should report the missing secret file")
 	}
 }
 

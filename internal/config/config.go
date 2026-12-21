@@ -55,26 +55,25 @@ type Config struct {
 	MaxRecipients      int
 	OperationTimeout   time.Duration
 	ConfirmTTL         time.Duration
+
+	secretErrs secretErrors
+}
+
+// secretErrors defers secret loading failures to the validation for the
+// backend that actually needs them, so an unused *_FILE cannot block startup.
+type secretErrors struct {
+	imapPassword error
+	smtpPassword error
+	jmapPassword error
+	apiToken     error
 }
 
 // Load reads configuration from environment variables and optional *_FILE secret sources.
 func Load() (Config, error) {
-	password, err := readSecret("WORKMAIL_IMAP_PASSWORD", "WORKMAIL_IMAP_PASSWORD_FILE")
-	if err != nil {
-		return Config{}, err
-	}
-	token, err := readSecret("WORKMAIL_API_TOKEN", "WORKMAIL_API_TOKEN_FILE")
-	if err != nil {
-		return Config{}, err
-	}
-	smtpPassword, err := readSecret("WORKMAIL_SMTP_PASSWORD", "WORKMAIL_SMTP_PASSWORD_FILE")
-	if err != nil {
-		return Config{}, err
-	}
-	jmapPassword, err := readSecret("WORKMAIL_JMAP_PASSWORD", "WORKMAIL_JMAP_PASSWORD_FILE")
-	if err != nil {
-		return Config{}, err
-	}
+	password, imapErr := readSecret("WORKMAIL_IMAP_PASSWORD", "WORKMAIL_IMAP_PASSWORD_FILE")
+	token, tokenErr := readSecret("WORKMAIL_API_TOKEN", "WORKMAIL_API_TOKEN_FILE")
+	smtpPassword, smtpErr := readSecret("WORKMAIL_SMTP_PASSWORD", "WORKMAIL_SMTP_PASSWORD_FILE")
+	jmapPassword, jmapErr := readSecret("WORKMAIL_JMAP_PASSWORD", "WORKMAIL_JMAP_PASSWORD_FILE")
 
 	cfg := Config{
 		Backend:            envOr("WORKMAIL_BACKEND", "imap"),
@@ -103,6 +102,12 @@ func Load() (Config, error) {
 		MaxRecipients:      defaultMaxRecipients,
 		OperationTimeout:   defaultOperationTimeout,
 		ConfirmTTL:         defaultConfirmTTL,
+		secretErrs: secretErrors{
+			imapPassword: imapErr,
+			smtpPassword: smtpErr,
+			jmapPassword: jmapErr,
+			apiToken:     tokenErr,
+		},
 	}
 	// Zero-config Zimbra default: reuse the IMAP connection identity for SMTP
 	// unless explicit SMTP overrides are provided.
@@ -112,8 +117,9 @@ func Load() (Config, error) {
 	if cfg.SMTPUsername == "" {
 		cfg.SMTPUsername = cfg.IMAPUsername
 	}
-	if cfg.SMTPPassword == "" {
+	if cfg.SMTPPassword == "" && smtpErr == nil {
 		cfg.SMTPPassword = cfg.IMAPPassword
+		cfg.secretErrs.smtpPassword = imapErr
 	}
 	if cfg.SMTPFrom == "" {
 		cfg.SMTPFrom = cfg.SMTPUsername
@@ -123,8 +129,9 @@ func Load() (Config, error) {
 	if cfg.JMAPUsername == "" {
 		cfg.JMAPUsername = cfg.IMAPUsername
 	}
-	if cfg.JMAPPassword == "" {
+	if cfg.JMAPPassword == "" && jmapErr == nil {
 		cfg.JMAPPassword = cfg.IMAPPassword
+		cfg.secretErrs.jmapPassword = imapErr
 	}
 
 	if err := loadInt("WORKMAIL_IMAP_PORT", &cfg.IMAPPort); err != nil {
@@ -183,7 +190,9 @@ func (c Config) ValidateIMAP() error {
 	if c.IMAPUsername == "" {
 		errs = append(errs, errors.New("WORKMAIL_IMAP_USERNAME is required"))
 	}
-	if c.IMAPPassword == "" || strings.EqualFold(c.IMAPPassword, "replace-me") {
+	if c.secretErrs.imapPassword != nil {
+		errs = append(errs, c.secretErrs.imapPassword)
+	} else if c.IMAPPassword == "" || strings.EqualFold(c.IMAPPassword, "replace-me") {
 		errs = append(errs, errors.New("WORKMAIL_IMAP_PASSWORD or WORKMAIL_IMAP_PASSWORD_FILE is required"))
 	}
 	if err := validateFolder(c.DefaultFolder); err != nil {
@@ -205,7 +214,9 @@ func (c Config) ValidateHTTP() error {
 	if err := ValidateLoopbackAddr(c.HTTPAddr); err != nil {
 		errs = append(errs, err)
 	}
-	if len(c.APIToken) < 32 || strings.HasPrefix(strings.ToLower(c.APIToken), "replace-") {
+	if c.secretErrs.apiToken != nil {
+		errs = append(errs, c.secretErrs.apiToken)
+	} else if len(c.APIToken) < 32 || strings.HasPrefix(strings.ToLower(c.APIToken), "replace-") {
 		errs = append(errs, errors.New("WORKMAIL_API_TOKEN or WORKMAIL_API_TOKEN_FILE must contain a non-placeholder token of at least 32 characters"))
 	}
 	return errors.Join(errs...)
@@ -223,7 +234,9 @@ func (c Config) ValidateSMTP() error {
 	if c.SMTPUsername == "" {
 		errs = append(errs, errors.New("WORKMAIL_SMTP_USERNAME is required (defaults to WORKMAIL_IMAP_USERNAME)"))
 	}
-	if c.SMTPPassword == "" {
+	if c.secretErrs.smtpPassword != nil {
+		errs = append(errs, c.secretErrs.smtpPassword)
+	} else if c.SMTPPassword == "" {
 		errs = append(errs, errors.New("WORKMAIL_SMTP_PASSWORD or WORKMAIL_SMTP_PASSWORD_FILE is required (defaults to the IMAP password)"))
 	}
 	if strings.TrimSpace(c.SMTPFrom) == "" {
@@ -243,7 +256,9 @@ func (c Config) ValidateJMAP() error {
 	if c.JMAPUsername == "" {
 		errs = append(errs, errors.New("WORKMAIL_JMAP_USERNAME is required (defaults to WORKMAIL_IMAP_USERNAME)"))
 	}
-	if c.JMAPPassword == "" {
+	if c.secretErrs.jmapPassword != nil {
+		errs = append(errs, c.secretErrs.jmapPassword)
+	} else if c.JMAPPassword == "" {
 		errs = append(errs, errors.New("WORKMAIL_JMAP_PASSWORD or WORKMAIL_JMAP_PASSWORD_FILE is required (defaults to the IMAP password)"))
 	}
 	if err := validateFolder(c.DefaultFolder); err != nil {

@@ -7,6 +7,7 @@ import (
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/spapas/workmail-mcp/internal/config"
 	maildomain "github.com/spapas/workmail-mcp/internal/mail"
 )
 
@@ -66,6 +67,52 @@ func (s *stubService) Stats(_ context.Context, folder string) (maildomain.Folder
 		out.Folder = folder
 	}
 	return out, nil
+}
+
+func TestToolAnnotations(t *testing.T) {
+	ctx := context.Background()
+	srv := NewServer(&stubService{}, nil, config.Config{}, nil, "test")
+	t1, t2 := mcpsdk.NewInMemoryTransports()
+	if _, err := srv.Connect(ctx, t1, nil); err != nil {
+		t.Fatal(err)
+	}
+	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "test", Version: "1"}, nil)
+	cs, err := client.Connect(ctx, t2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	reads := map[string]bool{
+		"mail_list_folders": true, "mail_stats": true, "mail_search": true,
+		"mail_recent": true, "mail_get": true, "mail_get_attachment": true,
+		"mail_get_thread": true,
+	}
+	seen := 0
+	for tool, err := range cs.Tools(ctx, nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen++
+		if tool.Annotations == nil {
+			t.Fatalf("%s has no annotations", tool.Name)
+		}
+		isRead := reads[tool.Name]
+		if tool.Annotations.ReadOnlyHint != isRead {
+			t.Fatalf("%s ReadOnlyHint = %v, want %v", tool.Name, tool.Annotations.ReadOnlyHint, isRead)
+		}
+		if isRead {
+			continue
+		}
+		wantDestructive := tool.Name == "mail_confirm"
+		gotDestructive := tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint
+		if gotDestructive != wantDestructive {
+			t.Fatalf("%s destructive = %v, want %v", tool.Name, gotDestructive, wantDestructive)
+		}
+	}
+	if seen != len(reads)+6 {
+		t.Fatalf("saw %d tools, want %d", seen, len(reads)+6)
+	}
 }
 
 func TestStatsHandlerReturnsCounts(t *testing.T) {

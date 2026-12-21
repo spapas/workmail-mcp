@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$ROOT/tmp/integration"
 CONTAINER="workmail-mcp-greenmail"
-IMAGE="greenmail/standalone:2.1.13"
+IMAGE="greenmail/standalone:2.1.18"
 BIN="$TMP/workmail-mcp"
 
 cleanup() {

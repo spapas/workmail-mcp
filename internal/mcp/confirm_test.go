@@ -3,6 +3,8 @@ package mcp
 import (
 	"testing"
 	"time"
+
+	maildomain "github.com/spapas/workmail-mcp/internal/mail"
 )
 
 func TestPendingStoreSingleUse(t *testing.T) {
@@ -33,6 +35,30 @@ func TestPendingStoreExpiry(t *testing.T) {
 	s.mu.Unlock()
 	if _, err := s.claim(id); err == nil {
 		t.Fatal("expired claim should fail")
+	}
+}
+
+func TestPendingStoreEntryLimit(t *testing.T) {
+	s := newPendingStore(time.Minute)
+	for i := 0; i < maxPendingEntries; i++ {
+		if _, _, err := s.create(pendingPayload{Kind: "delete", Summary: "x"}); err != nil {
+			t.Fatalf("entry %d: %v", i, err)
+		}
+	}
+	if _, _, err := s.create(pendingPayload{Kind: "delete", Summary: "x"}); err == nil {
+		t.Fatal("entry over limit should fail")
+	}
+}
+
+func TestPendingStoreByteLimit(t *testing.T) {
+	s := newPendingStore(time.Minute)
+	s.maxBytes = 10
+	big := &maildomain.SendRequest{Attachments: []maildomain.OutgoingAttachment{{Data: make([]byte, 6)}}}
+	if _, _, err := s.create(pendingPayload{Kind: "send", Send: big}); err != nil {
+		t.Fatalf("first staged send failed: %v", err)
+	}
+	if _, _, err := s.create(pendingPayload{Kind: "send", Send: big}); err == nil {
+		t.Fatal("staged send over byte limit should fail")
 	}
 }
 
